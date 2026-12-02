@@ -35,10 +35,11 @@
  * - monthOutflow: sum of append-only `SupplierPayment.amountPoisha`
  *   (type='payment', ALL sourceTypes, each payment counted once) whose
  *   effective date (paidAt ?? createdAt) falls in the current Dhaka month.
- * - monthExpense: UNAVAILABLE in this repo version — the Step 8 Expense
- *   module is not present here, so no expense total is invented; the
- *   dashboard returns `expensePoisha: null` plus an explanatory note.
+ * - monthExpense: sum of `Expense.amountPoisha` over POSTED expenses whose
+ *   `expenseDate` falls in the current Dhaka month (Step 8 Expense module).
+ *   Voided expenses are excluded, mirroring cancelled-sale exclusion.
  */
+import Expense from './expense.model.js';
 import Payment from './payment.model.js';
 import Purchase from './purchase.model.js';
 import RefillBatch from './refill-batch.model.js';
@@ -58,7 +59,7 @@ const requireTenant = (businessId) => requireObjectId(businessId, 'business id')
 export const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
 export const MAX_RANGE_MS = 366 * 24 * 60 * 60 * 1000;
 export const REPORT_TYPES = Object.freeze([
-  'purchases', 'sales', 'refills', 'customer-due', 'supplier-due', 'stock-movements', 'current-stock',
+  'purchases', 'sales', 'refills', 'expenses', 'customer-due', 'supplier-due', 'stock-movements', 'current-stock',
 ]);
 
 /** Start/end (UTC Dates, [start, end)) of the Asia/Dhaka calendar day containing `instant`. */
@@ -156,7 +157,7 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
   const month = dhakaMonthRange(instant);
   const inRange = (date, range) => date && date >= range.start && date < range.end;
 
-  const [todaySales, allDueSales, receipts, batches, stocks, monthPayments, streams] = await Promise.all([
+  const [todaySales, allDueSales, receipts, batches, stocks, monthPayments, monthExpenses, streams] = await Promise.all([
     Sale.find({ businessId: tenantId, status: { $ne: 'cancelled' }, saleDate: { $gte: day.start, $lt: day.end } })
       .select('total paidAmount dueAmount items').session(session ?? null).lean(),
     Sale.find({ businessId: tenantId, status: { $ne: 'cancelled' } })
@@ -167,6 +168,8 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
       .select('items').session(session ?? null).lean(),
     Stock.find({ businessId: tenantId }).select('fullQty emptyQty damagedQty rejectedQty newQty').session(session ?? null).lean(),
     Payment.find({ businessId: tenantId }).select('amount paidAt createdAt').session(session ?? null).lean(),
+    Expense.find({ businessId: tenantId, status: 'posted', expenseDate: { $gte: month.start, $lt: month.end } })
+      .select('amountPoisha').session(session ?? null).lean(),
     supplierStreams(tenantId, session),
   ]);
 
@@ -232,9 +235,8 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
       outflowPoisha: sumPoisha(monthSupplierPayments.map((p) => p.amountPoisha)),
       outflowDefinition: 'Sum of SupplierPayment.amountPoisha (type=payment, all sourceTypes) with paidAt ?? createdAt in the current Asia/Dhaka month.',
       netPoisha: sumPoisha(monthIncomePayments.map((p) => p.amount)) - sumPoisha(monthSupplierPayments.map((p) => p.amountPoisha)),
-      // Step 8 Expense is not present in this repo version; no total invented.
-      expensePoisha: null,
-      expenseNote: 'Expense totals unavailable: the Step 8 Expense module is not present in this repository version.',
+      // Step 8 Expense: posted expenses dated inside this Dhaka month; voided excluded.
+      expensePoisha: sumPoisha(monthExpenses.map((e) => e.amountPoisha)),
     },
   };
 };
@@ -251,7 +253,7 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
   // "now", not a window: a supplied range is validated but does not filter.
   const hasRange = from !== undefined && from !== null && to !== undefined && to !== null;
   const range = hasRange ? validateReportRange(from, to) : null;
-  const dated = ['purchases', 'sales', 'refills', 'stock-movements'].includes(type);
+  const dated = ['purchases', 'sales', 'refills', 'expenses', 'stock-movements'].includes(type);
   if (dated && !range) throw new ValidationError('from and to are required for this report.', 'INVALID_DATE_RANGE');
   const window = range ? { $gte: range.from, $lt: range.toExclusive } : null;
   const base = { type, from: range?.from ?? null, to: range?.to ?? null };
@@ -290,6 +292,23 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
       damagedQty: sumPoisha(items.map((i) => i.damagedQty)),
       cylindersReceived: sumPoisha(items.map((i) => i.fullQty + i.rejectedQty + i.damagedQty)),
       chargePoisha: sumPoisha(items.map((i) => i.chargePoisha)),
+    } };
+  }
+
+  if (type === 'expenses') {
+    // Posted expenses only; voided rows stay in history but never in totals.
+    const filter = { businessId: tenantId, status: 'posted', expenseDate: window };
+    const rows = await Expense.find(filter).sort({ expenseDate: -1 }).session(session ?? null).lean();
+    const byCategory = new Map();
+    for (const row of rows) {
+      const entry = byCategory.get(row.category) ?? { category: row.category, count: 0, amountPoisha: 0 };
+      entry.count += 1; entry.amountPoisha += row.amountPoisha;
+      byCategory.set(row.category, entry);
+    }
+    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(rows, p, l), totals: {
+      count: rows.length,
+      totalAmountPoisha: sumPoisha(rows.map((r) => r.amountPoisha)),
+      byCategory: [...byCategory.values()].sort((a, b) => b.amountPoisha - a.amountPoisha),
     } };
   }
 

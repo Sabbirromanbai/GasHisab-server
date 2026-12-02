@@ -54,7 +54,7 @@ after(async () => {
   await disconnectTestDatabase();
 });
 
-test('empty data: dashboard is all zeros and expense is flagged unavailable', async () => {
+test('empty data: dashboard is all zeros including a zero expense total', async () => {
   const dash = await getDashboard({ businessId: businessB._id, now });
   assert.equal(dash.today.sales.count, 0);
   assert.equal(dash.today.sales.totalPoisha, 0);
@@ -69,8 +69,10 @@ test('empty data: dashboard is all zeros and expense is flagged unavailable', as
   );
   assert.equal(dash.month.incomePoisha, 0);
   assert.equal(dash.month.outflowPoisha, 0);
-  assert.equal(dash.month.expensePoisha, null);
-  assert.match(dash.month.expenseNote, /Step 8/);
+  // Step 8 Expense module now present: a business with no expenses reports a
+  // real zero total (previously `null` + an "unavailable" note).
+  assert.equal(dash.month.expensePoisha, 0);
+  assert.equal(dash.month.expenseNote, undefined);
 });
 
 test('dashboard math: sales, refill, dues, stock, month income/outflow; no double-count', async () => {
@@ -153,7 +155,7 @@ test('dashboard math: sales, refill, dues, stock, month income/outflow; no doubl
   // month outflow = purchase payment 10000 + refill payment 4000, each once
   assert.equal(dash.month.outflowPoisha, 14000);
   assert.equal(dash.month.netPoisha, 26000);
-  assert.equal(dash.month.expensePoisha, null);
+  assert.equal(dash.month.expensePoisha, 0); // no expenses recorded for business A
 });
 
 test('tenant isolation: business B sees none of business A data in dashboard or reports', async () => {
@@ -224,7 +226,8 @@ test('reports: totals, pagination, due groupings, stock movements, range validat
   assert.equal(paged.totals.totalPoisha, 100000);
 
   // validation: unknown type, missing range for dated reports, oversized range
-  await assert.rejects(getReport({ businessId: businessA._id, type: 'expenses', from, to }), (e) => e.code === 'INVALID_REPORT_TYPE');
+  // 'expenses' is a valid report type now (Step 8); probe with a bogus type.
+  await assert.rejects(getReport({ businessId: businessA._id, type: 'bogus-type', from, to }), (e) => e.code === 'INVALID_REPORT_TYPE');
   await assert.rejects(getReport({ businessId: businessA._id, type: 'sales' }), (e) => e.code === 'INVALID_DATE_RANGE');
   await assert.rejects(
     getReport({ businessId: businessA._id, type: 'sales', from: '2024-01-01', to: '2026-06-01' }),

@@ -68,6 +68,6 @@ test('sumPoisha: exact integer sums; rejects floats and unsafe totals', () => {
   assert.throws(() => sumPoisha([Number.MAX_SAFE_INTEGER, 1]), /exceeds/);
 });
 
-test('REPORT_TYPES covers the Step 9 report set', () => {
-  assert.deepEqual([...REPORT_TYPES], ['purchases', 'sales', 'refills', 'customer-due', 'supplier-due', 'stock-movements', 'current-stock']);
+test('REPORT_TYPES covers the Step 9 report set plus Step 8 expenses', () => {
+  assert.deepEqual([...REPORT_TYPES], ['purchases', 'sales', 'refills', 'expenses', 'customer-due', 'supplier-due', 'stock-movements', 'current-stock']);
 });

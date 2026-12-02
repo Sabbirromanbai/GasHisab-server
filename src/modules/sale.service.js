@@ -1,14 +1,23 @@
 /**
  * New Cylinder Sales Foundation (Phase 2 Step 5).
  *
- * NOT Sales Returns, NOT refunds, NOT Customer Sale Returns, NOT customer
- * advance allocation, NOT multi-warehouse sales, NOT Supplier Returns/Purchase.
+ * NOT financial Sales Returns, NOT refunds, NOT customer advance allocation,
+ * NOT multi-warehouse sales, NOT Supplier Returns/Purchase. No money is ever
+ * returned or discounted by a return here.
  * Sell ONLY NEW-CYLINDER stock (`Stock.newQty`, `kind==='lpg_cylinder'`),
  * NOT full/empty/damaged/rejected. Atomic stock decrement no-negative +
  * append-only StockMovement + append-only customer Payment. Tenant-safe.
  * Reuses existing `Sale` + `Payment`; NO duplicate financial/payment abstraction.
  * `businessId` from verified auth; integer poisha; `inTransaction`; `runIdempotently`.
  * Dealer controls all selling prices; `Product` prices NEVER auto-modified.
+ *
+ * EXCHANGE EXTENSION: a sale line may record `returnedEmptyQty` — the EMPTY
+ * cylinders the customer handed back with the sale. A return is recorded
+ * against the line's own product, so brand + size always match the sold
+ * cylinder by construction (the product's same-brand exchange rule); it can
+ * never exceed the line quantity. Returned empties are credited to
+ * `Stock.emptyQty` with an append-only `exchange`/`empty`/`in` movement in
+ * the same transaction. Sales without returns are completely unchanged.
  */
 import mongoose from 'mongoose';
 import Business from './business.model.js';
@@ -72,7 +81,18 @@ const validateItems = (items) => {
     if (!isPositiveInt(item.quantity)) throw new ValidationError('item.quantity must be a positive whole number.', 'INVALID_QUANTITY');
     const unitSellingPricePoisha = item.unitSellingPricePoisha ?? item.unitPrice; // `unitPrice` alias preserved
     if (!isPoisha(unitSellingPricePoisha)) throw new ValidationError('item.unitSellingPricePoisha must be a non-negative whole number of poisha.', 'INVALID_UNIT_PRICE');
-    return { productIdRaw: item.productId, quantity: item.quantity, unitPrice: unitSellingPricePoisha };
+    // Optional exchange return of empties for THIS line's product only.
+    let returnedEmptyQty = 0;
+    if (item.returnedEmptyQty !== undefined && item.returnedEmptyQty !== null) {
+      if (!Number.isSafeInteger(item.returnedEmptyQty) || item.returnedEmptyQty < 0) {
+        throw new ValidationError('item.returnedEmptyQty must be a non-negative whole number.', 'INVALID_RETURNED_EMPTY_QTY');
+      }
+      if (item.returnedEmptyQty > item.quantity) {
+        throw new ValidationError('item.returnedEmptyQty must not exceed item.quantity.', 'RETURNED_EMPTY_EXCEEDS_SOLD');
+      }
+      returnedEmptyQty = item.returnedEmptyQty;
+    }
+    return { productIdRaw: item.productId, quantity: item.quantity, unitPrice: unitSellingPricePoisha, returnedEmptyQty };
   });
 };
 
@@ -94,10 +114,15 @@ export const createSale = async ({
   const rawItems = validateItems(items);
 
   // `requestHash` FULL canonical payload; `note`/`reference` included.
+  // `returnedEmptyQty` joins the hash ONLY when a return is present, so a
+  // no-return payload hashes byte-identically to before the exchange extension.
   const requestHash = generateRequestHash({
     businessId: tenantId, customerId: customerId ?? null, actorId: actor, invoiceNumber: invoice,
     saleDate: saleDate ? new Date(saleDate).toISOString() : null,
-    items: rawItems.map((i) => ({ productId: i.productIdRaw, quantity: i.quantity, unitSellingPricePoisha: i.unitPrice })),
+    items: rawItems.map((i) => ({
+      productId: i.productIdRaw, quantity: i.quantity, unitSellingPricePoisha: i.unitPrice,
+      ...(i.returnedEmptyQty > 0 ? { returnedEmptyQty: i.returnedEmptyQty } : {}),
+    })),
     note: note ?? null, reference: reference ?? null,
   });
 
@@ -119,6 +144,8 @@ export const createSale = async ({
         items.push({
           productId: product._id, kind: 'lpg_cylinder', brand: product.brand, cylinderSizeKg: product.cylinderSizeKg,
           quantity: raw.quantity, unitPrice: raw.unitPrice, lineTotal,
+          // Stored ONLY when a return happened; absent otherwise (unchanged shape).
+          ...(raw.returnedEmptyQty > 0 ? { returnedEmptyQty: raw.returnedEmptyQty } : {}),
         });
       }
       if (!Number.isSafeInteger(subtotal)) throw new ValidationError('Sale total exceeds safe integer poisha.', 'AMOUNT_TOO_LARGE');
@@ -149,6 +176,26 @@ export const createSale = async ({
           sourceType: 'sale', sourceId: sale._id, sourceLineId: item._id, movementGroupId,
           reference: optionalString(reference, 'reference', 120), note: 'New-cylinder sale.', createdBy: actor, idempotencyKey: `${key}#sale:${item._id}`,
         });
+
+        // ---- exchange return: credit RETURNED EMPTIES of this line's own
+        // product (same brand + size by construction) to `emptyQty`. The
+        // stock row necessarily exists — the decrement above just matched it.
+        if (item.returnedEmptyQty > 0) {
+          const returnUpdate = await Stock.updateOne(
+            { businessId: tenantId, productId: item.productId, warehouseId: null },
+            { $inc: { emptyQty: item.returnedEmptyQty, version: 1 } },
+            { session, runValidators: true },
+          );
+          if (returnUpdate.matchedCount !== 1) {
+            throw new ConflictError('Stock row missing for returned empties.', 'STOCK_NOT_FOUND');
+          }
+          movements.push({
+            businessId: tenantId, productId: item.productId, warehouseId: null,
+            movementType: 'exchange', quantity: item.returnedEmptyQty, stockBucket: 'empty', direction: 'in',
+            sourceType: 'sale', sourceId: sale._id, sourceLineId: item._id, movementGroupId,
+            reference: optionalString(reference, 'reference', 120), note: 'Empty cylinder returned on sale (exchange).', createdBy: actor, idempotencyKey: `${key}#exchange:${item._id}`,
+          });
+        }
       }
       if (movements.length > 0) await StockMovement.create(movements, { session, ordered: true });
       return sale;

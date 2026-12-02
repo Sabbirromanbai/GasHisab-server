@@ -11,6 +11,7 @@ import { createCustomerRouter } from './routes/customers.js';
 import { createSupplierRouter } from './routes/suppliers.js';
 import { createRefillBatchRouter, createRefillRateRouter, createRefillRouter } from './routes/refills.js';
 import { createReportRouter } from './routes/reports.js';
+import { createExpenseCategoryRouter, createExpenseRouter } from './routes/expenses.js';
 import { createWarehouseRouter } from './routes/warehouses.js';
 import { resolveClientIp } from './security/client-ip.js';
 import { isAllowedUnsafeRequest } from './security/request-origin.js';
@@ -67,6 +68,9 @@ export const createApp = ({ auth, config }) => {
   app.use('/api/refill-rates', createRefillRateRouter(auth));
   app.use('/api/refill-batches', createRefillBatchRouter(auth));
   app.use('/api/refills', createRefillRouter(auth));
+  // Expenses (Phase 2 Step 8): tenant-scoped; void-only corrections, no delete.
+  app.use('/api/expenses', createExpenseRouter(auth));
+  app.use('/api/expense-categories', createExpenseCategoryRouter(auth));
   // Dashboard & Reports foundation (Phase 2 Step 9), read-only, tenant-scoped.
   app.use('/api/reports', createReportRouter(auth));
   app.use('/api/warehouses', createWarehouseRouter(auth));

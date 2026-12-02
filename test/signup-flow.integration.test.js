@@ -189,7 +189,7 @@ test('GET /api/reports/dashboard returns zeros for the new tenant', async () => 
   assert.equal(dashboard.stock.fullQty, 0);
   assert.equal(dashboard.stock.newQty, 0);
   assert.equal(dashboard.month.incomePoisha, 0);
-  assert.equal(dashboard.month.expensePoisha, null);
+  assert.equal(dashboard.month.expensePoisha, 0); // Step 8 present: real zero total
 });
 
 test('dashboard without X-Business-Id is rejected', async () => {

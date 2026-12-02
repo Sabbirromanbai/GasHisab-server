@@ -31,6 +31,19 @@ const saleItemSchema = new mongoose.Schema(
         message: 'Item quantity must be a positive whole number.',
       },
     },
+    // Exchange return (Step 5 extension): EMPTY cylinders of THIS line's own
+    // product (same brand + size by construction) handed back by the customer
+    // with the sale. Optional/additive — absent on sales without returns, so
+    // historical rows and no-return payloads are unchanged. Never exceeds
+    // `quantity` (enforced in sale.service). Credited to `Stock.emptyQty`.
+    returnedEmptyQty: {
+      type: Number,
+      min: 0,
+      validate: {
+        validator: Number.isSafeInteger,
+        message: 'Returned empty quantity must be a non-negative whole number.',
+      },
+    },
     // All sale money fields are integer poisha to avoid floating-point rounding.
     unitPrice: {
       type: Number,
