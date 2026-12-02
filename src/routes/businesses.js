@@ -5,6 +5,7 @@ import {
   listBusinessesForUser,
   removeBusinessMember,
   updateBusinessMember,
+  updateBusinessProfile,
 } from '../modules/business.service.js';
 
 /**
@@ -42,6 +43,27 @@ export const createBusinessRouter = (auth) => {
       return res.status(201).json({ business });
     } catch (error) {
       // Status/code mapping lives in the central HTTP mapper, never here.
+      return next(error);
+    }
+  });
+
+  // PATCH /api/businesses/:id — owner-only profile update (name, contact,
+  // address). The tenant guard derives the business from the verified
+  // X-Business-Id header; the path id must name that same business or the
+  // service answers BUSINESS_NOT_FOUND. The slug is never editable.
+  router.patch('/:id', ...withTenant(auth, ['owner']), async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const business = await updateBusinessProfile({
+        businessId: req.params.id,
+        tenantBusinessId: req.auth.businessId,
+        name: body.name,
+        contact: body.contact,
+        address: body.address,
+        actorId: req.auth.userId,
+      });
+      return res.json({ business });
+    } catch (error) {
       return next(error);
     }
   });

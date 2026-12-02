@@ -58,6 +58,29 @@ const slugify = (name) =>
 
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
+const ADDRESS_FIELDS = ['addressLine1', 'addressLine2', 'city', 'region', 'postalCode', 'country'];
+
+// Sanitize contact — only allow known fields (shared by create + profile update).
+const sanitizeContact = (contact) => {
+  const sanitized = {};
+  if (contact && typeof contact === 'object') {
+    if (typeof contact.email === 'string') sanitized.email = contact.email.trim().toLowerCase();
+    if (typeof contact.phone === 'string') sanitized.phone = contact.phone.trim();
+  }
+  return sanitized;
+};
+
+// Sanitize address — only allow known fields (shared by create + profile update).
+const sanitizeAddress = (address) => {
+  const sanitized = {};
+  if (address && typeof address === 'object') {
+    for (const field of ADDRESS_FIELDS) {
+      if (typeof address[field] === 'string') sanitized[field] = address[field].trim();
+    }
+  }
+  return sanitized;
+};
+
 /**
  * Create a business and an owner membership for the creator atomically.
  * Prevents mass assignment by accepting only whitelisted fields.
@@ -76,20 +99,8 @@ export const createBusiness = async ({ name, slug, contact, address, createdBy }
     throw new ValidationError('Business slug must contain only lowercase letters, numbers, and hyphens.');
   }
 
-  // Sanitize contact — only allow known fields.
-  const sanitizedContact = {};
-  if (contact && typeof contact === 'object') {
-    if (typeof contact.email === 'string') sanitizedContact.email = contact.email.trim().toLowerCase();
-    if (typeof contact.phone === 'string') sanitizedContact.phone = contact.phone.trim();
-  }
-
-  // Sanitize address — only allow known fields.
-  const sanitizedAddress = {};
-  if (address && typeof address === 'object') {
-    for (const field of ['addressLine1', 'addressLine2', 'city', 'region', 'postalCode', 'country']) {
-      if (typeof address[field] === 'string') sanitizedAddress[field] = address[field].trim();
-    }
-  }
+  const sanitizedContact = sanitizeContact(contact);
+  const sanitizedAddress = sanitizeAddress(address);
 
   const creatorId = requireObjectId(createdBy, 'user id');
 
@@ -238,5 +249,83 @@ export const removeBusinessMember = async ({ businessId, userId, actorId }) => {
     await touchMembershipRevision(session, tenantId);
     await membership.deleteOne({ session });
     return { removed: true };
+  });
+};
+
+/**
+ * Update a business profile. Owner-only (re-checked in the transaction,
+ * like every membership mutation). Editable: `name`, `contact` ({ email,
+ * phone }) and `address` (the six model fields). The slug is the business's
+ * public identifier and is NEVER editable — it, `status`, `multiWarehouse`
+ * and any other body field are ignored (whitelist, mirroring createBusiness
+ * mass-assignment prevention). Contact/address updates merge per field: a
+ * provided string replaces the stored value, an empty string clears it, an
+ * omitted field is left untouched. Model validators (email format, field
+ * lengths) still run on save.
+ */
+export const updateBusinessProfile = async ({ businessId, tenantBusinessId, name, contact, address, actorId }) => {
+  const targetId = requireObjectId(businessId, 'business id');
+  const actorUserId = requireObjectId(actorId, 'user id');
+
+  // The tenant context comes from the verified X-Business-Id header; a
+  // profile update may only ever target that same business. A mismatch is
+  // reported as not-found so another tenant's existence is never confirmed.
+  if (tenantBusinessId !== undefined && tenantBusinessId !== null
+    && String(requireObjectId(tenantBusinessId, 'business id')) !== String(targetId)) {
+    throw new NotFoundError('Business not found.', 'BUSINESS_NOT_FOUND');
+  }
+
+  if (name === undefined && contact === undefined && address === undefined) {
+    throw new ValidationError('A name, contact, or address is required.');
+  }
+  if (contact !== undefined && (typeof contact !== 'object' || contact === null || Array.isArray(contact))) {
+    throw new ValidationError('Contact must be an object.');
+  }
+  if (address !== undefined && (typeof address !== 'object' || address === null || Array.isArray(address))) {
+    throw new ValidationError('Address must be an object.');
+  }
+
+  // Same name rule as createBusiness.
+  let trimmedName;
+  if (name !== undefined) {
+    trimmedName = typeof name === 'string' ? name.trim() : '';
+    if (!trimmedName || trimmedName.length > 120) {
+      throw new ValidationError('Business name is required and must be at most 120 characters.');
+    }
+  }
+
+  return inTransaction(async (session) => {
+    await assertActiveOwner(session, targetId, actorUserId);
+    const business = await Business.findOne({ _id: targetId, status: 'active' }).session(session);
+    if (!business) throw new NotFoundError('Business not found.', 'BUSINESS_NOT_FOUND');
+
+    if (trimmedName !== undefined) business.name = trimmedName;
+
+    if (contact !== undefined) {
+      const merged = { ...(business.contact?.toObject() ?? {}) };
+      const patch = sanitizeContact(contact);
+      for (const field of ['email', 'phone']) {
+        if (field in patch) {
+          if (patch[field]) merged[field] = patch[field];
+          else delete merged[field]; // empty string clears the field
+        }
+      }
+      business.contact = merged;
+    }
+
+    if (address !== undefined) {
+      const merged = { ...(business.address?.toObject() ?? {}) };
+      const patch = sanitizeAddress(address);
+      for (const field of ADDRESS_FIELDS) {
+        if (field in patch) {
+          if (patch[field]) merged[field] = patch[field];
+          else delete merged[field]; // empty string clears the field
+        }
+      }
+      business.address = merged;
+    }
+
+    await business.save({ session });
+    return business.toObject();
   });
 };

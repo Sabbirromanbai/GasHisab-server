@@ -1,7 +1,7 @@
 import express from 'express';
 import { withTenant } from '../auth/middleware.js';
 import { normalizeIdempotencyKey, requireObjectId } from '../kernel/index.js';
-import { createRefillRate, dispatchRefillBatch, getSupplierAccountSummary, recordRefillReceipt, recordReplacementReceipt, recordSupplierPayment, resolveRefillIssue } from '../modules/refill.service.js';
+import { createRefillRate, dispatchRefillBatch, getRefillBatch, getSupplierAccountSummary, listRefillBatches, listRefillRates, recordRefillReceipt, recordReplacementReceipt, recordSupplierPayment, resolveRefillIssue } from '../modules/refill.service.js';
 
 /**
  * Tenant-secure Refill API — the CORE LPG workflow: a dealer dispatches EMPTY
@@ -18,15 +18,34 @@ import { createRefillRate, dispatchRefillBatch, getSupplierAccountSummary, recor
  *   /api/refills        — createRefillRouter (issue resolutions, replacement
  *                         receipts, supplier payments, supplier refill account)
  *
- * The refill service exposes no list/get/update functions for rates, batches
- * or receipts, so no such endpoints exist here; reads are available through
- * /api/reports (Step 9) and the supplier account summary below.
+ * Reads: rates and batches are listable (member reads, paginated) and a
+ * batch detail returns its receipts, issue resolutions, replacement
+ * receipts and payments. Rates stay append-only — there is no rate update
+ * or delete endpoint by design.
  */
 const bodyOf = (req) => (req.body && typeof req.body === 'object' ? req.body : {});
+const pageNum = (v, d) => { const n = Number(v); return Number.isSafeInteger(n) && n >= 1 ? n : d; };
+const queryString = (v) => (typeof v === 'string' && v.trim() ? v : undefined);
 
 export const createRefillRateRouter = (auth) => {
   const router = express.Router();
+  const tenant = withTenant(auth);
   const tenantWrite = withTenant(auth, ['owner', 'admin']);
+
+  // list rate versions (newest first); filter by supplierId / productId
+  router.get('/', ...tenant, async (req, res, next) => {
+    try {
+      const result = await listRefillRates({
+        businessId: req.auth.businessId,
+        requestedBy: req.auth.userId,
+        supplierId: queryString(req.query.supplierId),
+        productId: queryString(req.query.productId),
+        page: pageNum(req.query.page, 1),
+        limit: pageNum(req.query.limit, 50),
+      });
+      return res.json(result);
+    } catch (error) { return next(error); }
+  });
 
   // register a new rate version for supplier + product (size/brand snapshot
   // is taken from the product by the service); history is never overwritten
@@ -50,7 +69,35 @@ export const createRefillRateRouter = (auth) => {
 
 export const createRefillBatchRouter = (auth) => {
   const router = express.Router();
+  const tenant = withTenant(auth);
   const tenantWrite = withTenant(auth, ['owner', 'admin']);
+
+  // list batches (newest dispatch first); filter by supplierId / status
+  router.get('/', ...tenant, async (req, res, next) => {
+    try {
+      const result = await listRefillBatches({
+        businessId: req.auth.businessId,
+        requestedBy: req.auth.userId,
+        supplierId: queryString(req.query.supplierId),
+        status: queryString(req.query.status),
+        page: pageNum(req.query.page, 1),
+        limit: pageNum(req.query.limit, 50),
+      });
+      return res.json(result);
+    } catch (error) { return next(error); }
+  });
+
+  // batch detail incl. receipts, issue resolutions, replacement receipts, payments
+  router.get('/:id', ...tenant, async (req, res, next) => {
+    try {
+      const batch = await getRefillBatch({
+        businessId: req.auth.businessId,
+        batchId: requireObjectId(req.params.id, 'refill batch id'),
+        requestedBy: req.auth.userId,
+      });
+      return res.json({ batch });
+    } catch (error) { return next(error); }
+  });
 
   // dispatch a batch of empty cylinders to the plant; idempotent by
   // (businessId, dispatchNumber) inside the service; decrements empty stock

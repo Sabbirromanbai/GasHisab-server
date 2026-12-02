@@ -801,6 +801,161 @@ export const recordSupplierPayment = async ({
   });
 };
 
+const pageParams = (page, limit) => {
+  const p = Number.isSafeInteger(page) ? Math.max(1, page) : 1;
+  const l = Number.isSafeInteger(limit) ? Math.min(100, Math.max(1, limit)) : 50;
+  return { page: p, limit: l };
+};
+
+const optionalFilterId = (value, field, code) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (!mongoose.isValidObjectId(value)) throw new ValidationError(`${field} must be a valid id.`, code);
+  return toId(value);
+};
+
+const batchTotals = (batch) => {
+  let dispatchedQty = 0;
+  let receivedQty = 0;
+  for (const item of batch.items) {
+    dispatchedQty += item.dispatchedQty;
+    receivedQty += item.receivedQty;
+  }
+  return { dispatchedQty, receivedQty, remainingQty: dispatchedQty - receivedQty };
+};
+
+const supplierNameById = async (businessId, supplierIds, session) => {
+  if (supplierIds.length === 0) return new Map();
+  const suppliers = await Supplier.find({ _id: { $in: supplierIds }, businessId })
+    .select('_id name')
+    .session(session)
+    .lean();
+  return new Map(suppliers.map((supplier) => [idString(supplier._id), supplier.name]));
+};
+
+/**
+ * List refill rates for the tenant (newest version first), optionally
+ * filtered by supplier and/or product. Rates are append-only versions, so
+ * this is the read side of POST /api/refill-rates.
+ */
+export const listRefillRates = async ({
+  businessId, requestedBy, supplierId, productId, page = 1, limit = 50,
+}) => {
+  requireValue(businessId, 'businessId is required.');
+  requireValue(requestedBy, 'requestedBy is required.');
+  const tenantId = toId(businessId);
+  const actorId = toId(requestedBy);
+  const supplierFilter = optionalFilterId(supplierId, 'supplierId', 'INVALID_SUPPLIER_ID');
+  const productFilter = optionalFilterId(productId, 'productId', 'INVALID_PRODUCT_ID');
+  const { page: p, limit: l } = pageParams(page, limit);
+
+  return inTransaction(async (session) => {
+    await assertTenantBusiness(tenantId, session);
+    await assertActor(actorId, tenantId, session);
+    const filter = { businessId: tenantId };
+    if (supplierFilter) filter.supplierId = supplierFilter;
+    if (productFilter) filter.productId = productFilter;
+    const [rates, total] = await Promise.all([
+      RefillRate.find(filter)
+        .sort({ effectiveFrom: -1, createdAt: -1 })
+        .skip((p - 1) * l)
+        .limit(l)
+        .session(session)
+        .lean(),
+      RefillRate.countDocuments(filter).session(session),
+    ]);
+    return { rates, page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
+  });
+};
+
+/**
+ * List refill batches for the tenant, newest dispatch first, paginated.
+ * Each batch carries its snapshotted items plus dispatched/received/
+ * remaining totals and the supplier's current name for display.
+ */
+export const listRefillBatches = async ({
+  businessId, requestedBy, supplierId, status, page = 1, limit = 50,
+}) => {
+  requireValue(businessId, 'businessId is required.');
+  requireValue(requestedBy, 'requestedBy is required.');
+  const tenantId = toId(businessId);
+  const actorId = toId(requestedBy);
+  const supplierFilter = optionalFilterId(supplierId, 'supplierId', 'INVALID_SUPPLIER_ID');
+  if (status !== undefined && status !== null && status !== ''
+    && !['dispatched', 'partially_received', 'received'].includes(status)) {
+    throw new ValidationError('Batch status must be dispatched, partially_received, or received.', 'INVALID_STATUS');
+  }
+  const { page: p, limit: l } = pageParams(page, limit);
+
+  return inTransaction(async (session) => {
+    await assertTenantBusiness(tenantId, session);
+    await assertActor(actorId, tenantId, session);
+    const filter = { businessId: tenantId };
+    if (supplierFilter) filter.supplierId = supplierFilter;
+    if (status) filter.status = status;
+    const [docs, total] = await Promise.all([
+      RefillBatch.find(filter)
+        .sort({ dispatchedAt: -1, createdAt: -1 })
+        .skip((p - 1) * l)
+        .limit(l)
+        .session(session)
+        .lean(),
+      RefillBatch.countDocuments(filter).session(session),
+    ]);
+    const names = await supplierNameById(
+      tenantId,
+      [...new Set(docs.map((doc) => idString(doc.supplierId)))],
+      session,
+    );
+    const batches = docs.map((doc) => ({
+      ...doc,
+      supplierName: names.get(idString(doc.supplierId)) ?? null,
+      totals: batchTotals(doc),
+    }));
+    return { batches, page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
+  });
+};
+
+/**
+ * One refill batch with its full audit trail: receipts, issue resolutions,
+ * replacement receipts, and supplier payments recorded against the batch.
+ * Cross-tenant ids resolve to REFILL_BATCH_NOT_FOUND, never a leak.
+ */
+export const getRefillBatch = async ({ businessId, batchId, requestedBy }) => {
+  requireValue(businessId, 'businessId is required.');
+  requireValue(batchId, 'batchId is required.');
+  requireValue(requestedBy, 'requestedBy is required.');
+  const tenantId = toId(businessId);
+  const refillBatchId = toId(batchId);
+  const actorId = toId(requestedBy);
+
+  return inTransaction(async (session) => {
+    await assertTenantBusiness(tenantId, session);
+    await assertActor(actorId, tenantId, session);
+    const batch = await RefillBatch.findOne({ _id: refillBatchId, businessId: tenantId })
+      .session(session)
+      .lean();
+    if (!batch) throw new NotFoundError('Refill batch was not found in this business.', 'REFILL_BATCH_NOT_FOUND');
+
+    const detailFilter = { businessId: tenantId, batchId: refillBatchId };
+    const [receipts, issues, replacementReceipts, payments, names] = await Promise.all([
+      RefillReceipt.find(detailFilter).sort({ receivedAt: 1, createdAt: 1 }).session(session).lean(),
+      RefillIssueResolution.find(detailFilter).sort({ createdAt: 1 }).session(session).lean(),
+      RefillReplacementReceipt.find(detailFilter).sort({ receivedAt: 1, createdAt: 1 }).session(session).lean(),
+      SupplierPayment.find(detailFilter).sort({ createdAt: 1 }).session(session).lean(),
+      supplierNameById(tenantId, [idString(batch.supplierId)], session),
+    ]);
+    return {
+      ...batch,
+      supplierName: names.get(idString(batch.supplierId)) ?? null,
+      totals: batchTotals(batch),
+      receipts,
+      issues,
+      replacementReceipts,
+      payments,
+    };
+  });
+};
+
 export const getSupplierAccountSummary = async ({ businessId, supplierId, requestedBy }) => {
   requireValue(businessId, 'businessId is required.');
   requireValue(supplierId, 'supplierId is required.');
