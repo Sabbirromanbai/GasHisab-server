@@ -18,8 +18,8 @@ const queryString = (v) => (typeof v === 'string' && v.trim() ? v : undefined);
 
 export const createExpenseRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth);
-  const tenantWrite = withTenant(auth, ['owner', 'admin']);
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   router.get('/', ...tenant, async (req, res, next) => {
     try {
@@ -79,8 +79,8 @@ export const createExpenseRouter = (auth) => {
 
 export const createExpenseCategoryRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth);
-  const tenantWrite = withTenant(auth, ['owner', 'admin']);
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   // list (seeds the starter defaults on first access)
   router.get('/', ...tenant, async (req, res, next) => {

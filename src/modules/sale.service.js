@@ -4,8 +4,10 @@
  * NOT financial Sales Returns, NOT refunds, NOT customer advance allocation,
  * NOT multi-warehouse sales, NOT Supplier Returns/Purchase. No money is ever
  * returned or discounted by a return here.
- * Sell ONLY NEW-CYLINDER stock (`Stock.newQty`, `kind==='lpg_cylinder'`),
- * NOT full/empty/damaged/rejected. Atomic stock decrement no-negative +
+ * Each sale line draws from ONE stock bucket chosen by its `source`
+ * (`kind==='lpg_cylinder'` only): 'new' (default) decrements `Stock.newQty`;
+ * 'refill' decrements `Stock.fullQty` — refilled cylinders received from the
+ * plant. NOT empty/damaged/rejected. Atomic stock decrement no-negative +
  * append-only StockMovement + append-only customer Payment. Tenant-safe.
  * Reuses existing `Sale` + `Payment`; NO duplicate financial/payment abstraction.
  * `businessId` from verified auth; integer poisha; `inTransaction`; `runIdempotently`.
@@ -18,6 +20,8 @@
  * never exceed the line quantity. Returned empties are credited to
  * `Stock.emptyQty` with an append-only `exchange`/`empty`/`in` movement in
  * the same transaction. Sales without returns are completely unchanged.
+ * A typical exchange line is `source:'refill'` + `returnedEmptyQty === quantity`:
+ * the customer hands back an empty and takes a refilled full cylinder.
  */
 import mongoose from 'mongoose';
 import Business from './business.model.js';
@@ -36,7 +40,13 @@ const isPoisha = (value) => Number.isSafeInteger(value) && value >= 0;
 const isPositiveInt = (value) => Number.isSafeInteger(value) && value >= 1;
 const PAYMENT_METHODS = new Set(['cash', 'bkash', 'nagad', 'bank', 'other']); // Cash, bKash, Nagad, Bank, Others
 const MAX = 1000;
-const NEW_BUCKET = 'new';
+// Per-line stock source: which Stock bucket a line draws from, the movement
+// bucket recorded for it, the typed guard when that bucket is short, and the
+// movement note. 'new' is the default and the historical behaviour.
+const SOURCE_BUCKETS = Object.freeze({
+  new: { stockField: 'newQty', movementBucket: 'new', guardCode: 'INSUFFICIENT_NEW_CYLINDER', guardMessage: 'Insufficient new-cylinder stock; sale would create negative stock.', note: 'New-cylinder sale.' },
+  refill: { stockField: 'fullQty', movementBucket: 'full', guardCode: 'INSUFFICIENT_REFILL_CYLINDER', guardMessage: 'Insufficient refilled-cylinder stock; sale would create negative stock.', note: 'Refill (exchange) sale — refilled full cylinder.' },
+});
 
 const requireTenant = (businessId) => requireObjectId(businessId, 'business id');
 const requireActor = async (actorId, businessId, session) => {
@@ -92,14 +102,26 @@ const validateItems = (items) => {
       }
       returnedEmptyQty = item.returnedEmptyQty;
     }
-    return { productIdRaw: item.productId, quantity: item.quantity, unitPrice: unitSellingPricePoisha, returnedEmptyQty };
+    // Stock source for this line: 'new' (default) or 'refill' (exchange sale
+    // out of refilled full stock). Anything else is a typed client error.
+    let source = 'new';
+    if (item.source !== undefined && item.source !== null) {
+      if (!Object.hasOwn(SOURCE_BUCKETS, item.source)) {
+        throw new ValidationError('item.source must be "new" or "refill".', 'INVALID_SALE_SOURCE');
+      }
+      source = item.source;
+    }
+    return { productIdRaw: item.productId, quantity: item.quantity, unitPrice: unitSellingPricePoisha, returnedEmptyQty, source };
   });
 };
 
 /**
- * Create + post a new-cylinder Sale. Atomic; transaction-safe; idempotent.
- * Decrement `Stock.newQty` atomically `$gte`, no negative; append-only `sale`
- * `stockBucket:'new'` `direction:'out'` movements. `Product` prices NOT changed.
+ * Create + post a Sale. Atomic; transaction-safe; idempotent.
+ * Each line decrements its source bucket atomically `$gte`, no negative
+ * ('new' → `Stock.newQty`, 'refill' → `Stock.fullQty`); append-only `sale`
+ * movements record the bucket drawn (`stockBucket:'new'|'full'`,
+ * `direction:'out'`). Any short line aborts the whole sale — no partial
+ * stock changes. `Product` prices NOT changed.
  */
 export const createSale = async ({
   businessId, customerId, actorId, invoiceNumber, saleDate, items,
@@ -116,12 +138,15 @@ export const createSale = async ({
   // `requestHash` FULL canonical payload; `note`/`reference` included.
   // `returnedEmptyQty` joins the hash ONLY when a return is present, so a
   // no-return payload hashes byte-identically to before the exchange extension.
+  // Same precedent for `source`: it joins ONLY when 'refill', so a default
+  // ('new') payload — absent or explicit — hashes exactly as before.
   const requestHash = generateRequestHash({
     businessId: tenantId, customerId: customerId ?? null, actorId: actor, invoiceNumber: invoice,
     saleDate: saleDate ? new Date(saleDate).toISOString() : null,
     items: rawItems.map((i) => ({
       productId: i.productIdRaw, quantity: i.quantity, unitSellingPricePoisha: i.unitPrice,
       ...(i.returnedEmptyQty > 0 ? { returnedEmptyQty: i.returnedEmptyQty } : {}),
+      ...(i.source === 'refill' ? { source: i.source } : {}),
     })),
     note: note ?? null, reference: reference ?? null,
   });
@@ -144,6 +169,8 @@ export const createSale = async ({
         items.push({
           productId: product._id, kind: 'lpg_cylinder', brand: product.brand, cylinderSizeKg: product.cylinderSizeKg,
           quantity: raw.quantity, unitPrice: raw.unitPrice, lineTotal,
+          // Stock source snapshot ('new' default; schema default also fills it).
+          source: raw.source,
           // Stored ONLY when a return happened; absent otherwise (unchanged shape).
           ...(raw.returnedEmptyQty > 0 ? { returnedEmptyQty: raw.returnedEmptyQty } : {}),
         });
@@ -153,28 +180,32 @@ export const createSale = async ({
 
       const [sale] = await Sale.create([{
         businessId: tenantId, customerId: customer, invoiceNumber: invoice, saleDate: saleDate ? new Date(saleDate) : undefined,
-        items, subtotal, discount: 0, total, paidAmount: 0, dueAmount: total, status: 'unpaid',
+        // A zero-total sale (e.g. a free replacement cylinder) owes
+        // nothing: it is born `paid` with due 0, never `unpaid`.
+        items, subtotal, discount: 0, total, paidAmount: 0, dueAmount: total, status: total === 0 ? 'paid' : 'unpaid',
         note: optionalString(note, 'note', MAX), reference: optionalString(reference, 'reference', 120),
         createdBy: actor, idempotencyKey: key, requestHash,
       }], { session, ordered: true });
 
-      // ---- atomic NEW-CYLINDER stock decrement (no-negative) ----
+      // ---- atomic per-line stock decrement (no-negative), bucket per source ----
       const movementGroupId = new mongoose.Types.ObjectId();
       const movements = [];
       for (const item of sale.items) {
+        // Historical/absent source reads as 'new' (the default bucket).
+        const bucket = SOURCE_BUCKETS[item.source ?? 'new'] ?? SOURCE_BUCKETS.new;
         const stockUpdate = await Stock.updateOne(
-          { businessId: tenantId, productId: item.productId, warehouseId: null, newQty: { $gte: item.quantity } },
-          { $inc: { newQty: -item.quantity, version: 1 } },
+          { businessId: tenantId, productId: item.productId, warehouseId: null, [bucket.stockField]: { $gte: item.quantity } },
+          { $inc: { [bucket.stockField]: -item.quantity, version: 1 } },
           { session, runValidators: true },
         );
         if (stockUpdate.matchedCount !== 1) {
-          throw new ConflictError('Insufficient new-cylinder stock; sale would create negative stock.', 'INSUFFICIENT_NEW_CYLINDER');
+          throw new ConflictError(bucket.guardMessage, bucket.guardCode);
         }
         movements.push({
           businessId: tenantId, productId: item.productId, warehouseId: null,
-          movementType: 'sale', quantity: item.quantity, stockBucket: NEW_BUCKET, direction: 'out',
+          movementType: 'sale', quantity: item.quantity, stockBucket: bucket.movementBucket, direction: 'out',
           sourceType: 'sale', sourceId: sale._id, sourceLineId: item._id, movementGroupId,
-          reference: optionalString(reference, 'reference', 120), note: 'New-cylinder sale.', createdBy: actor, idempotencyKey: `${key}#sale:${item._id}`,
+          reference: optionalString(reference, 'reference', 120), note: bucket.note, createdBy: actor, idempotencyKey: `${key}#sale:${item._id}`,
         });
 
         // ---- exchange return: credit RETURNED EMPTIES of this line's own

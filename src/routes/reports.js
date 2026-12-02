@@ -12,7 +12,7 @@ const dateParam = (v) => (typeof v === 'string' && v.trim() ? v : undefined);
 
 export const createReportRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth);
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
 
   router.get('/dashboard', ...tenant, async (req, res, next) => {
     try {

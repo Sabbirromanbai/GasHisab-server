@@ -13,8 +13,8 @@ const bodyOf = (req) => (req.body && typeof req.body === 'object' ? req.body : {
 
 export const createPurchaseRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth);
-  const tenantWrite = withTenant(auth, ['owner', 'admin']);
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   router.get('/', ...tenant, async (req, res, next) => {
     try {

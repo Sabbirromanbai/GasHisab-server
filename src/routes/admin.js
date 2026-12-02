@@ -1,7 +1,13 @@
 import express from 'express';
 import { requirePlatformAdmin } from '../auth/middleware.js';
 import {
+  adminCancelDealerSubscription,
+  adminDeleteDealer,
+  adminPermanentDeleteDealer,
+  adminRestoreDealer,
   approveClaim,
+  approveDealerCancelRequest,
+  dismissDealerCancelRequest,
   getAdminBusinessDetail,
   getAdminOverview,
   listAdminBusinesses,
@@ -35,12 +41,14 @@ export const createAdminRouter = (auth) => {
     } catch (error) { return next(error); }
   });
 
-  // All businesses with owner + live subscription (search + status filter).
+  // All businesses with owner + live subscription (search + status
+  // filter). Soft-deleted dealers are hidden unless ?deleted=only.
   router.get('/businesses', admin, async (req, res, next) => {
     try {
       const businesses = await listAdminBusinesses({
         q: typeof req.query.q === 'string' ? req.query.q : undefined,
         status: typeof req.query.status === 'string' ? req.query.status : undefined,
+        deleted: typeof req.query.deleted === 'string' ? req.query.deleted : undefined,
       });
       return res.json({ businesses });
     } catch (error) { return next(error); }
@@ -51,6 +59,75 @@ export const createAdminRouter = (auth) => {
     try {
       const detail = await getAdminBusinessDetail({ businessId: req.params.id });
       return res.json(detail);
+    } catch (error) { return next(error); }
+  });
+
+  // Cancel a dealer's subscription immediately (ends access now;
+  //  history kept; a manual extend can revive it afterwards).
+  router.post('/dealers/:businessId/subscription/cancel', admin, async (req, res, next) => {
+    try {
+      const result = await adminCancelDealerSubscription({
+        businessId: req.params.businessId,
+        adminId: req.auth.userId,
+      });
+      return res.json(result);
+    } catch (error) { return next(error); }
+  });
+
+  // Approve a dealer's pending cancellation request: the same
+  // immediate cancel as above, with the request marked approved.
+  router.post('/dealers/:businessId/subscription/cancel-request/approve', admin, async (req, res, next) => {
+    try {
+      const result = await approveDealerCancelRequest({
+        businessId: req.params.businessId,
+        adminId: req.auth.userId,
+      });
+      return res.json(result);
+    } catch (error) { return next(error); }
+  });
+
+  // Dismiss a dealer's pending cancellation request without cancelling.
+  router.post('/dealers/:businessId/subscription/cancel-request/dismiss', admin, async (req, res, next) => {
+    try {
+      const result = await dismissDealerCancelRequest({
+        businessId: req.params.businessId,
+        adminId: req.auth.userId,
+      });
+      return res.json(result);
+    } catch (error) { return next(error); }
+  });
+
+  // Soft-delete a dealer: access dies at once, data is kept and the
+  // dealer can be restored from the Deleted list.
+  router.post('/dealers/:businessId/delete', admin, async (req, res, next) => {
+    try {
+      const result = await adminDeleteDealer({
+        businessId: req.params.businessId,
+        adminId: req.auth.userId,
+      });
+      return res.json(result);
+    } catch (error) { return next(error); }
+  });
+
+  // Restore a soft-deleted dealer.
+  router.post('/dealers/:businessId/restore', admin, async (req, res, next) => {
+    try {
+      const result = await adminRestoreDealer({
+        businessId: req.params.businessId,
+        adminId: req.auth.userId,
+      });
+      return res.json(result);
+    } catch (error) { return next(error); }
+  });
+
+  // Permanently erase a dealer — only an already soft-deleted one.
+  router.delete('/dealers/:businessId/permanent', admin, async (req, res, next) => {
+    try {
+      const result = await adminPermanentDeleteDealer({
+        businessId: req.params.businessId,
+        adminId: req.auth.userId,
+      });
+      return res.json(result);
     } catch (error) { return next(error); }
   });
 

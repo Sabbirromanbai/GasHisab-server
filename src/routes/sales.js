@@ -12,8 +12,8 @@ const bodyOf = (req) => (req.body && typeof req.body === 'object' ? req.body : {
 
 export const createSaleRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth);
-  const tenantWrite = withTenant(auth, ['owner', 'admin']);
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   // read-only sale stock reconciliation (`newQty` vs append-only sale ledger); scoped business+product
   router.get('/reconciliation/stock', ...tenant, async (req, res, next) => {

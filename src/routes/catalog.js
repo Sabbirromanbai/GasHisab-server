@@ -31,11 +31,11 @@ import {
  */
 
 const bodyOf = (req) => (req.body && typeof req.body === 'object' ? req.body : {});
-const tenantRoles = (auth) => withTenant(auth, ['owner', 'admin']);
+const tenantRoles = (auth) => withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
 export const createCatalogRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth); // reads: any active member
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true }); // reads: any active member
   const tenantWrite = tenantRoles(auth); // writes: owner/admin
   const platformAdmin = requirePlatformAdmin(auth);
 

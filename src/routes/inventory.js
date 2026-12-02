@@ -51,8 +51,8 @@ const requireProductId = (raw) => requireObjectId(raw, 'product id');
 
 export const createInventoryRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth); // reads: any active member
-  const tenantWrite = withTenant(auth, ['owner', 'admin']); // writes: owner/admin
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true }); // reads: any active member
+  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // writes: owner/admin
 
   // GET /api/inventory/stock?productId&warehouseId
   router.get('/stock', ...tenant, async (req, res, next) => {

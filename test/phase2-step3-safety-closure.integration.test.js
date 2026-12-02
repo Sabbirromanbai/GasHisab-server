@@ -13,6 +13,7 @@ import StockMovement from '../src/modules/stock-movement.model.js';
 import User from '../src/modules/user.model.js';
 import Warehouse from '../src/modules/warehouse.model.js';
 import { assertTestDatabaseIsEmpty, connectTestDatabase, disconnectTestDatabase } from './support/test-database.js';
+import { seedTrialSubscription } from './support/trial-subscription.js';
 
 const password = 'correct horse battery staple';
 let app; let server; let baseUrl; let origin; let auth;
@@ -35,6 +36,8 @@ before(async () => {
 
   businessA = await Business.create({ name: 'A', slug: `invapi-a-${Date.now()}`, status: 'active' });
   businessB = await Business.create({ name: 'B', slug: `invapi-b-${Date.now()}`, status: 'active' });
+  await seedTrialSubscription(businessA._id);
+  await seedTrialSubscription(businessB._id);
   ownerA = await createUser('oa'); adminA = await createUser('aa'); staffA = await createUser('sa'); ownerB = await createUser('ob'); outsider = await createUser('out');
   await BusinessMember.create([
     { businessId: businessA._id, userId: ownerA.user._id, role: 'owner', status: 'active' },

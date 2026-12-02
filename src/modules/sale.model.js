@@ -10,6 +10,12 @@ const saleItemSchema = new mongoose.Schema(
       required: true,
     },
     kind: { type: String, enum: ['lpg_cylinder'], default: 'lpg_cylinder', required: true }, // new-cylinder sales only
+    // Which stock bucket this line draws from: 'new' = brand-new cylinders
+    // (`Stock.newQty`, the historical behaviour), 'refill' = refilled FULL
+    // cylinders (`Stock.fullQty`) — the everyday exchange sale. Additive:
+    // historical rows predate the field, so readers must treat an absent
+    // `source` as 'new'. Validated in sale.service (typed INVALID_SALE_SOURCE).
+    source: { type: String, enum: ['new', 'refill'], default: 'new' },
     // These values are copied from the product so old invoices do not change with the catalog.
     brand: { type: String, required: true, trim: true, maxlength: 80 },
     cylinderSizeKg: {

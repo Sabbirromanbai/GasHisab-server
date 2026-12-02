@@ -7,7 +7,9 @@ import {
   getSubscription,
   handleUddoktaPayWebhook,
   listSubscriptionPayments,
+  requestSubscriptionCancellation,
   startCheckout,
+  withdrawSubscriptionCancellation,
 } from '../modules/subscription.service.js';
 
 /**
@@ -68,6 +70,32 @@ export const createSubscriptionRouter = (auth, { gateway, checkoutUrls } = {}) =
     } catch (error) { return next(error); }
   });
 
+  // Ask the platform admin to cancel this subscription (owner/admin
+  // write). A dealer can NEVER cancel directly: this only records a
+  // pending request; the subscription itself is untouched until a
+  // super-admin approves the request under /api/admin.
+  router.post('/cancel-request', ...tenantWrite, async (req, res, next) => {
+    try {
+      const subscription = await requestSubscriptionCancellation({
+        businessId: req.auth.businessId,
+        actorId: req.auth.userId,
+        reason: bodyOf(req).reason,
+      });
+      return res.json({ subscription });
+    } catch (error) { return next(error); }
+  });
+
+  // Withdraw a pending cancellation request (owner/admin write).
+  router.post('/cancel-request/withdraw', ...tenantWrite, async (req, res, next) => {
+    try {
+      const subscription = await withdrawSubscriptionCancellation({
+        businessId: req.auth.businessId,
+        actorId: req.auth.userId,
+      });
+      return res.json({ subscription });
+    } catch (error) { return next(error); }
+  });
+
   // Submit a manual wallet payment claim (dealer paid the owner's
   // bKash/Nagad/Rocket number directly). Owner/admin write; the amount is
   // priced server-side and nothing extends until a super-admin approves
@@ -80,6 +108,7 @@ export const createSubscriptionRouter = (auth, { gateway, checkoutUrls } = {}) =
         actorId: req.auth.userId,
         months: body.months,
         method: body.method,
+        payerName: body.payerName,
         trxId: body.trxId,
         senderNumber: body.senderNumber,
       });

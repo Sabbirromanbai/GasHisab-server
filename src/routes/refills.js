@@ -29,8 +29,8 @@ const queryString = (v) => (typeof v === 'string' && v.trim() ? v : undefined);
 
 export const createRefillRateRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth);
-  const tenantWrite = withTenant(auth, ['owner', 'admin']);
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   // list rate versions (newest first); filter by supplierId / productId
   router.get('/', ...tenant, async (req, res, next) => {
@@ -69,8 +69,8 @@ export const createRefillRateRouter = (auth) => {
 
 export const createRefillBatchRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth);
-  const tenantWrite = withTenant(auth, ['owner', 'admin']);
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   // list batches (newest dispatch first); filter by supplierId / status
   router.get('/', ...tenant, async (req, res, next) => {
@@ -140,8 +140,8 @@ export const createRefillBatchRouter = (auth) => {
 
 export const createRefillRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth);
-  const tenantWrite = withTenant(auth, ['owner', 'admin']);
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   // resolve rejected/damaged cylinders from a receipt: replace | return | hold
   // (a held resolution may later be superseded by a replace/return one)

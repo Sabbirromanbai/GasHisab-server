@@ -42,10 +42,14 @@ const businessSchema = new mongoose.Schema(
     address: { type: addressSchema, default: () => ({}) },
     status: {
       type: String,
-      enum: ['active', 'suspended'],
+      enum: ['active', 'suspended', 'deleted'],
       default: 'active',
       required: true,
     },
+    // Soft-delete stamp (platform admin): a `deleted` business keeps
+    // every record in the database but loses all tenant access until
+    // restored; only a soft-deleted business can be permanently erased.
+    deletedAt: { type: Date },
     // Bumped on every membership mutation. Concurrent owner changes write this
     // same document so MongoDB raises a write conflict instead of letting two
     // requests both pass the last-owner check and orphan the business.

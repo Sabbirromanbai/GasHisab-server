@@ -978,8 +978,13 @@ export const getSupplierAccountSummary = async ({ businessId, supplierId, reques
       { $match: match },
       { $group: { _id: null, total: { $sum: '$chargePoisha' } } },
     ]).session(session);
+    // ONLY the refill stream counts here: payments recorded against refill
+    // batches (sourceType 'refill_batch', type 'payment'). Purchase payments
+    // (sourceType 'purchase') belong to the SEPARATE purchase ledger and must
+    // never net against refill charges — same semantics as report.service's
+    // supplierRefillCredit (ledgers separate, combined: false).
     const payments = await SupplierPayment.aggregate([
-      { $match: match },
+      { $match: { ...match, sourceType: 'refill_batch', type: 'payment' } },
       { $group: { _id: null, total: { $sum: '$amountPoisha' } } },
     ]).session(session);
 

@@ -14,6 +14,7 @@ import User from '../src/modules/user.model.js';
 import { createProduct, updateProduct } from '../src/modules/catalog.service.js';
 import { ConflictError } from '../src/errors.js';
 import { assertTestDatabaseIsEmpty, connectTestDatabase, disconnectTestDatabase } from './support/test-database.js';
+import { seedTrialSubscription } from './support/trial-subscription.js';
 
 const password = 'correct horse battery staple';
 let app;
@@ -58,6 +59,8 @@ before(async () => {
 
   businessA = await Business.create({ name: 'Dealer A', slug: `dealer-a-${Date.now()}`, status: 'active' });
   businessB = await Business.create({ name: 'Dealer B', slug: `dealer-b-${Date.now()}`, status: 'active' });
+  await seedTrialSubscription(businessA._id);
+  await seedTrialSubscription(businessB._id);
 
   ownerA = await createUser('owner-a');
   adminA = await createUser('admin-a');

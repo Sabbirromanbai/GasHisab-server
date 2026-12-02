@@ -120,6 +120,9 @@ export const ensureSubscription = async (businessId, { session, now = new Date()
 };
 
 export const effectiveStatus = (subscription, now) => {
+  // A stored `cancelled` (admin-applied) is terminal until a payment
+  // revives the row.
+  if (subscription.status === 'cancelled') return 'cancelled';
   if (now.getTime() >= subscription.currentPeriodEnd.getTime()) return 'expired';
   return subscription.status === 'trial' ? 'trial' : 'active';
 };
@@ -134,6 +137,14 @@ export const toSubscriptionDto = (subscription, now) => {
     currentPeriodEnd: subscription.currentPeriodEnd,
     daysLeft: Math.max(0, Math.ceil((subscription.currentPeriodEnd.getTime() - now.getTime()) / DAY_MS)),
     startedAt: subscription.createdAt,
+    cancelledAt: subscription.cancelledAt ?? null,
+    // The dealer's cancellation request ('none' when there is none);
+    // a 'pending' request changes nothing until an admin approves it.
+    cancelRequest: {
+      status: subscription.cancelRequest?.status ?? 'none',
+      reason: subscription.cancelRequest?.reason ?? null,
+      requestedAt: subscription.cancelRequest?.requestedAt ?? null,
+    },
   };
 };
 
@@ -153,6 +164,56 @@ export const getSubscription = async ({ businessId, now = new Date() } = {}) => 
   return toSubscriptionDto(subscription, now);
 };
 
+// ---------- cancellation requests (dealer asks, admin decides) ----------
+
+/**
+ * Dealer asks to cancel: records a PENDING cancellation request with
+ * an optional reason. A dealer can never cancel directly — the request
+ * by itself changes neither the status nor access; only a super-admin
+ * approving it (admin.service) cancels the subscription. Re-requesting
+ * while one is pending simply refreshes the reason and the timestamp.
+ * A subscription that already ended (expired/cancelled) has nothing
+ * to request against — typed 409.
+ */
+export const requestSubscriptionCancellation = async ({
+  businessId, actorId, reason, now = new Date(),
+} = {}) => {
+  const tenantId = requireTenant(businessId);
+  const cleanReason = typeof reason === 'string' && reason.trim()
+    ? reason.trim().slice(0, 200)
+    : undefined;
+  await requireActiveBusiness(tenantId, null);
+  await requireActor(actorId, tenantId, null);
+  const subscription = await ensureSubscription(tenantId, { now });
+  const status = effectiveStatus(subscription, now);
+  if (status === 'expired' || status === 'cancelled') {
+    throw new ConflictError(
+      'This subscription has already ended. Renew to keep using GasHisab.',
+      'SUBSCRIPTION_ALREADY_ENDED',
+    );
+  }
+  subscription.cancelRequest = { status: 'pending', reason: cleanReason, requestedAt: now };
+  await subscription.save();
+  return toSubscriptionDto(subscription, now);
+};
+
+/**
+ * Dealer withdraws a pending cancellation request: back to 'none',
+ * reason and timestamp wiped. Withdrawing when nothing is pending is
+ * a safe no-op.
+ */
+export const withdrawSubscriptionCancellation = async ({ businessId, actorId, now = new Date() } = {}) => {
+  const tenantId = requireTenant(businessId);
+  await requireActiveBusiness(tenantId, null);
+  await requireActor(actorId, tenantId, null);
+  const subscription = await ensureSubscription(tenantId, { now });
+  if (subscription.cancelRequest?.status === 'pending') {
+    subscription.cancelRequest = { status: 'none', reason: undefined, requestedAt: undefined };
+    await subscription.save();
+  }
+  return toSubscriptionDto(subscription, now);
+};
+
 // ---------- payments ----------
 
 export const toPaymentDto = (payment) => ({
@@ -165,6 +226,7 @@ export const toPaymentDto = (payment) => ({
   gatewayMethod: payment.gatewayMethod,
   note: payment.note,
   // Manual-payment claim fields (null/'none' for gateway + manual rows).
+  payerName: payment.payerName ?? null,
   trxId: payment.trxId ?? null,
   senderNumber: payment.senderNumber ?? null,
   claimStatus: payment.claimStatus ?? 'none',
@@ -267,6 +329,10 @@ export const completeSubscriptionPayment = async ({
   if (!stillRunning) subscription.currentPeriodStart = now;
   subscription.currentPeriodEnd = addMonthsDhaka(base, payment.months);
   subscription.status = 'active';
+  // Paying revives the plan: an applied cancellation is undone by the
+  // new paid period (this is also how a super-admin's manual extend
+  // brings an admin-cancelled dealer back).
+  subscription.cancelledAt = undefined;
   await subscription.save({ session });
 
   payment.status = 'completed';
@@ -390,7 +456,7 @@ const BD_MOBILE_PATTERN = /^01\d{9}$/;
  * is the atomic backstop for races.
  */
 export const createPaymentClaim = async ({
-  businessId, actorId, months, method, trxId, senderNumber, now = new Date(),
+  businessId, actorId, months, method, trxId, senderNumber, payerName, now = new Date(),
 } = {}) => {
   const tenantId = requireTenant(businessId);
   const plan = getSubscriptionPlan(months);
@@ -408,6 +474,15 @@ export const createPaymentClaim = async ({
   if (!BD_MOBILE_PATTERN.test(cleanSenderNumber)) {
     throw new ValidationError('Sender number must be a valid mobile number (01XXXXXXXXX).', 'INVALID_SENDER_NUMBER');
   }
+  // The payer's name is required: it is the first thing the reviewing
+  // admin matches against the wallet's own sender name.
+  const cleanPayerName = typeof payerName === 'string' ? payerName.trim() : '';
+  if (!cleanPayerName) {
+    throw new ValidationError('The name of the person who sent the payment is required.', 'PAYER_NAME_REQUIRED');
+  }
+  if (cleanPayerName.length > 80) {
+    throw new ValidationError('Payer name must be at most 80 characters.', 'INVALID_PAYER_NAME');
+  }
   await requireActiveBusiness(tenantId, null);
   const actor = await requireActor(actorId, tenantId, null);
   await ensureSubscription(tenantId, { now });
@@ -424,6 +499,7 @@ export const createPaymentClaim = async ({
       amountPoisha: plan.amountPoisha,
       status: 'pending',
       method,
+      payerName: cleanPayerName,
       trxId: cleanTrxId,
       senderNumber: cleanSenderNumber,
       claimStatus: 'pending',

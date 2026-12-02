@@ -5,6 +5,7 @@ import mongoose from 'mongoose';
 import { after, before, test } from 'node:test';
 import { createBetterAuth } from '../src/config/auth.js';
 import { assertTestDatabaseIsEmpty, connectTestDatabase, disconnectTestDatabase } from './support/test-database.js';
+import { seedTrialSubscription } from './support/trial-subscription.js';
 
 /**
  * HTTP-level refill routes test: the core LPG refill workflow through the
@@ -137,6 +138,7 @@ const makeTenant = async (prefix) => {
   const { user, cookie } = await createAuthUser(prefix);
   const business = await Business.create({ name: unique('Dealer'), slug: unique('dealer').toLowerCase() });
   await BusinessMember.create({ businessId: business._id, userId: user._id, role: 'owner' });
+  await seedTrialSubscription(business._id);
   const supplier = await Supplier.create({
     businessId: business._id,
     name: unique('Plant'),

@@ -1,7 +1,9 @@
 import mongoose from 'mongoose';
 import Business from '../modules/business.model.js';
 import BusinessMember from '../modules/business-member.model.js';
+import Subscription from '../modules/subscription.model.js';
 import User from '../modules/user.model.js';
+import { effectiveStatus } from '../modules/subscription.service.js';
 import { fromNodeHeaders } from 'better-auth/node';
 
 export const requireAuthentication = (auth) => async (req, res, next) => {
@@ -31,10 +33,15 @@ export const requireTenant = async (req, res, next) => {
   try {
     const businessId = new mongoose.Types.ObjectId(requestedBusinessId);
     const [business, membership] = await Promise.all([
-      Business.findOne({ _id: businessId, status: 'active' }).select('_id').lean(),
+      Business.findOne({ _id: businessId }).select('_id status').lean(),
       BusinessMember.findOne({ businessId, userId: req.auth.userId, status: 'active' }).select('role').lean(),
     ]);
-    if (!business || !membership) {
+    // A soft-deleted business is a distinct, explicit dead end: every
+    // tenant route for it fails here, before any module code runs.
+    if (business?.status === 'deleted') {
+      return res.status(403).json({ error: 'This business has been deleted.', code: 'BUSINESS_DELETED' });
+    }
+    if (!business || business.status !== 'active' || !membership) {
       return res.status(403).json({ error: 'Active business membership required.', code: 'TENANT_ACCESS_DENIED' });
     }
     req.auth.businessId = String(business._id);
@@ -63,6 +70,41 @@ export const requireRole = (...allowedRoles) => {
 };
 
 /**
+ * Subscription enforcement for MODULE routes (owner policy, no grace
+ * period): when the business's subscription period has ended
+ * (`expired`) or an admin cancelled it (`cancelled`), the app locks —
+ * reads AND writes — with a typed 403 SUBSCRIPTION_INACTIVE carrying
+ * the status. Only the billing path stays usable, and it does NOT use
+ * this guard: the subscription router (status, checkout, claims,
+ * cancel-request) and the businesses router (list/switch) stay open so
+ * a locked dealer can always renew. A business with NO subscription
+ * row is locked too ('none') — trial rows are auto-created with the
+ * business, so a missing row must never fail open on money access.
+ * Runs after `requireTenant`, so `req.auth.businessId` is verified.
+ */
+export const requireActiveSubscription = async (req, res, next) => {
+  try {
+    if (!req.auth?.businessId) {
+      return res.status(403).json({ error: 'Tenant authorization required.', code: 'TENANT_AUTHORIZATION_REQUIRED' });
+    }
+    const row = await Subscription.findOne({ businessId: req.auth.businessId })
+      .select('status currentPeriodEnd')
+      .lean();
+    const status = row ? effectiveStatus(row, new Date()) : 'none';
+    if (status !== 'trial' && status !== 'active') {
+      return res.status(403).json({
+        error: 'Your subscription is not active. Renew to keep using GasHisab.',
+        code: 'SUBSCRIPTION_INACTIVE',
+        subscriptionStatus: status,
+      });
+    }
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+};
+
+/**
  * Reusable tenant guard chain for mutating and tenant-scoped routes.
  *
  * Order: authenticated session -> verified active membership -> role policy.
@@ -73,8 +115,11 @@ export const requireRole = (...allowedRoles) => {
  *
  * The resolved context is frozen so a handler cannot be tricked into
  * overwriting `businessId` with untrusted input.
+ *
+ * `options.requireActiveSubscription` appends the subscription lock
+ * (see above) — module routers opt in; account/billing routers don't.
  */
-export const withTenant = (auth, roles = []) => {
+export const withTenant = (auth, roles = [], options = {}) => {
   if (!Array.isArray(roles)) throw new Error('withTenant roles must be an array.');
   const guards = [requireAuthentication(auth), requireTenant];
   if (roles.length > 0) guards.push(requireRole(...roles));
@@ -82,6 +127,7 @@ export const withTenant = (auth, roles = []) => {
     Object.freeze(req.auth);
     next();
   });
+  if (options.requireActiveSubscription) guards.push(requireActiveSubscription);
   return guards;
 };
 

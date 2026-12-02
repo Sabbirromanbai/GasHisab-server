@@ -73,6 +73,10 @@ const subscriptionPaymentSchema = new mongoose.Schema(
     // Free-text note; used by super-admin manual extensions.
     note: { type: String, trim: true, maxlength: 500, immutable: true },
     // --- Manual-payment claim fields (dealer-submitted wallet payments) ---
+    // The name of the person who sent the wallet payment, as reported by
+    // the dealer — the first thing the reviewing admin matches against
+    // the wallet's own sender name. Required on claim submission.
+    payerName: { type: String, trim: true, maxlength: 80, immutable: true },
     // The wallet's own transaction id, stored uppercase-normalized. Unique
     // across the platform (partial index below) so it can be claimed once.
     trxId: { type: String, trim: true, uppercase: true, maxlength: 20, immutable: true },

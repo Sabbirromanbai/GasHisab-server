@@ -262,7 +262,7 @@ let claimA;
 test('claim create: server-priced, normalized TrxID, pending claim; validation errors typed', async () => {
   const res = await request('/api/subscription/claims', {
     method: 'POST', cookie: ownerA.cookie, headers: tenantA.headers,
-    body: JSON.stringify({ months: 6, method: 'bkash', trxId: 'ab12cd34ef', senderNumber: '01712345678' }),
+    body: JSON.stringify({ months: 6, method: 'bkash', payerName: 'Karim Uddin', trxId: 'ab12cd34ef', senderNumber: '01712345678' }),
   });
   assert.equal(res.status, 201);
   claimA = (await res.json()).payment;
@@ -271,6 +271,7 @@ test('claim create: server-priced, normalized TrxID, pending claim; validation e
   assert.equal(claimA.method, 'bkash');
   assert.equal(claimA.status, 'pending');
   assert.equal(claimA.claimStatus, 'pending');
+  assert.equal(claimA.payerName, 'Karim Uddin');
   assert.equal(claimA.trxId, 'AB12CD34EF');
   assert.equal(claimA.senderNumber, '01712345678');
 
@@ -297,7 +298,7 @@ test('claim create: server-priced, normalized TrxID, pending claim; validation e
   // Staff cannot submit claims (owner/admin write).
   const staff = await request('/api/subscription/claims', {
     method: 'POST', cookie: staffA.cookie, headers: tenantA.headers,
-    body: JSON.stringify({ months: 1, method: 'nagad', trxId: 'STAFF12345', senderNumber: '01712345678' }),
+    body: JSON.stringify({ months: 1, method: 'nagad', payerName: 'Staff Person', trxId: 'STAFF12345', senderNumber: '01712345678' }),
   });
   assert.equal(staff.status, 403);
 
@@ -311,14 +312,14 @@ test('claim create: server-priced, normalized TrxID, pending claim; validation e
 test('claim create: duplicate TrxID is a 409 — same business and across businesses', async () => {
   const same = await request('/api/subscription/claims', {
     method: 'POST', cookie: ownerA.cookie, headers: tenantA.headers,
-    body: JSON.stringify({ months: 1, method: 'bkash', trxId: 'AB12CD34EF', senderNumber: '01712345678' }),
+    body: JSON.stringify({ months: 1, method: 'bkash', payerName: 'Karim Uddin', trxId: 'AB12CD34EF', senderNumber: '01712345678' }),
   });
   assert.equal(same.status, 409);
   assert.equal((await same.json()).code, 'CLAIM_DUPLICATE');
 
   const cross = await request('/api/subscription/claims', {
     method: 'POST', cookie: ownerB.cookie, headers: tenantB.headers,
-    body: JSON.stringify({ months: 1, method: 'nagad', trxId: 'ab12cd34ef', senderNumber: '01899999999' }),
+    body: JSON.stringify({ months: 1, method: 'nagad', payerName: 'Other Person', trxId: 'ab12cd34ef', senderNumber: '01899999999' }),
   });
   assert.equal(cross.status, 409);
   assert.equal((await cross.json()).code, 'CLAIM_DUPLICATE');
@@ -338,6 +339,7 @@ test('admin claims inbox: pending claim carries business + owner context', async
   assert.equal(claim.amountPoisha, 269500);
   assert.equal(claim.months, 6);
   assert.equal(claim.method, 'bkash');
+  assert.equal(claim.payerName, 'Karim Uddin');
   assert.equal(claim.trxId, 'AB12CD34EF');
   assert.equal(claim.senderNumber, '01712345678');
   assert.equal(claim.claimStatus, 'pending');
@@ -392,7 +394,7 @@ let claimB;
 test('reject: payment fails with the review note and the subscription does NOT extend', async () => {
   const created = await request('/api/subscription/claims', {
     method: 'POST', cookie: ownerB.cookie, headers: tenantB.headers,
-    body: JSON.stringify({ months: 1, method: 'rocket', trxId: 'RK77889900', senderNumber: '01955554444' }),
+    body: JSON.stringify({ months: 1, method: 'rocket', payerName: 'Rahim Sheikh', trxId: 'RK77889900', senderNumber: '01955554444' }),
   });
   assert.equal(created.status, 201);
   claimB = (await created.json()).payment;

@@ -21,7 +21,7 @@ import { setMultiWarehouse } from '../modules/inventory.service.js';
  */
 export const createWarehouseRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth);
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
 
   // implicit default single warehouse; no setup
   router.get('/default', ...tenant, async (req, res, next) => {
@@ -54,7 +54,7 @@ export const createWarehouseRouter = (auth) => {
   });
 
   // Multi-warehouse enablement endpoint: rejects unsafe `true`. `false` is a safe no-op.
-  router.patch('/config/multi-warehouse', ...withTenant(auth, ['owner', 'admin']), async (req, res, next) => {
+  router.patch('/config/multi-warehouse', ...withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }), async (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const result = await setMultiWarehouse({ businessId: req.auth.businessId, enabled: body.multiWarehouse ?? body.enabled });
