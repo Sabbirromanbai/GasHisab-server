@@ -477,3 +477,59 @@ test('expired business: backdated subscription counts as expired everywhere', as
   assert.deepEqual(expiredList.businesses.map((b) => b.businessId), [String(businessC._id)]);
   assert.equal(expiredList.businesses[0].subscription.daysLeft, 0);
 });
+
+let tenantD;
+test('dealer delete setup: a fresh dealer business to soft-delete', async () => {
+  const ownerD = await createAuthUser('adm-owner-d');
+  const createdD = await request('/api/businesses', {
+    method: 'POST', cookie: ownerD.cookie,
+    body: JSON.stringify({ name: unique('Delta LPG'), contact: { phone: '01633333333', email: ownerD.email } }),
+  });
+  assert.equal(createdD.status, 201);
+  const businessD = (await createdD.json()).business;
+  tenantD = { businessId: String(businessD._id), name: businessD.name };
+  assert.ok(await Business.findById(tenantD.businessId));
+});
+
+test('soft-delete: deleted=only lists ONLY soft-deleted dealers; default list excludes them', async () => {
+  const deleted = await request(`/api/admin/dealers/${tenantD.businessId}/delete`, {
+    method: 'POST', cookie: adminUser.cookie, body: JSON.stringify({}),
+  });
+  assert.equal(deleted.status, 200);
+  const deletedBody = await deleted.json();
+  assert.equal(deletedBody.business.businessId, tenantD.businessId);
+  assert.equal(deletedBody.business.status, 'deleted');
+  assert.ok(deletedBody.business.deletedAt);
+
+  const onlyDeleted = await (await request('/api/admin/businesses?deleted=only', { cookie: adminUser.cookie })).json();
+  const onlyIds = onlyDeleted.businesses.map((b) => b.businessId);
+  assert.ok(onlyIds.includes(tenantD.businessId), 'soft-deleted dealer must appear in deleted=only');
+  assert.ok(!onlyIds.includes(tenantA.businessId), 'active dealer must NOT appear in deleted=only');
+  assert.ok(onlyDeleted.businesses.every((b) => b.businessId === tenantD.businessId || b.deletedAt));
+
+  const defaults = await (await request('/api/admin/businesses', { cookie: adminUser.cookie })).json();
+  const defaultIds = defaults.businesses.map((b) => b.businessId);
+  assert.ok(!defaultIds.includes(tenantD.businessId), 'default list must exclude the soft-deleted dealer');
+  assert.ok(defaultIds.includes(tenantA.businessId), 'default list still includes active dealers');
+});
+
+test('permanent erase: ACTIVE dealer is rejected and survives; soft-deleted dealer is erased', async () => {
+  const activeErase = await request(`/api/admin/dealers/${tenantA.businessId}/permanent`, {
+    method: 'DELETE', cookie: adminUser.cookie,
+  });
+  assert.ok(activeErase.status >= 400 && activeErase.status < 500, `expected 4xx, got ${activeErase.status}`);
+  assert.equal((await activeErase.json()).code, 'BUSINESS_NOT_DELETED');
+  assert.ok(await Business.findById(tenantA.businessId), 'active business must still exist after rejected erase');
+
+  const erased = await request(`/api/admin/dealers/${tenantD.businessId}/permanent`, {
+    method: 'DELETE', cookie: adminUser.cookie,
+  });
+  assert.equal(erased.status, 200);
+  const erasedBody = await erased.json();
+  assert.equal(erasedBody.deleted, true);
+  assert.equal(erasedBody.businessId, tenantD.businessId);
+  assert.equal(await Business.findById(tenantD.businessId), null, 'soft-deleted business must be gone after permanent erase');
+
+  const onlyDeleted = await (await request('/api/admin/businesses?deleted=only', { cookie: adminUser.cookie })).json();
+  assert.ok(!onlyDeleted.businesses.map((b) => b.businessId).includes(tenantD.businessId));
+});

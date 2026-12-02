@@ -716,7 +716,6 @@ export const recordSupplierPayment = async ({
 }) => {
   requireValue(businessId, 'businessId is required.');
   requireValue(supplierId, 'supplierId is required.');
-  requireValue(batchId, 'batchId is required.');
   requireValue(idempotencyKey?.trim(), 'idempotencyKey is required.');
   requireValue(paidBy, 'paidBy is required.');
   if (!Number.isSafeInteger(amountPoisha) || amountPoisha < 1) {
@@ -724,17 +723,26 @@ export const recordSupplierPayment = async ({
   }
   if (!['cash', 'bkash', 'nagad', 'bank', 'other'].includes(method)) throw new ValidationError('Unsupported supplier payment method.', 'INVALID_METHOD');
   if (!['dispatch', 'receiving', 'later'].includes(timing)) throw new ValidationError('Payment timing must be dispatch, receiving, or later.', 'INVALID_TIMING');
-  if (timing === 'receiving' && !receiptId) throw new ValidationError('A receiving-time supplier payment must reference its receipt.', 'RECEIPT_REQUIRED');
+  // ADVANCE payment: no batchId means a standalone supplier credit
+  // (Zoho Books / Tally vendor-advance model). It is not tied to any
+  // batch or receipt and is applied to charges later (oldest-first).
+  const isAdvance = batchId === undefined || batchId === null || batchId === '';
+  if (isAdvance) {
+    if (receiptId) throw new ValidationError('An advance payment cannot reference a receipt without a refill batch.', 'RECEIPT_NOT_ALLOWED');
+    if (timing !== 'later') throw new ValidationError('An advance payment is standalone and must use timing "later".', 'INVALID_TIMING');
+  } else if (timing === 'receiving' && !receiptId) {
+    throw new ValidationError('A receiving-time supplier payment must reference its receipt.', 'RECEIPT_REQUIRED');
+  }
 
   const tenantId = toId(businessId);
   const supplierBusinessId = toId(supplierId);
-  const refillBatchId = toId(batchId);
+  const refillBatchId = isAdvance ? null : toId(batchId);
   const receiptObjectId = receiptId ? toId(receiptId) : undefined;
   const actorId = toId(paidBy);
   const requestHash = fingerprint({
     businessId: idString(tenantId),
     supplierId: idString(supplierBusinessId),
-    batchId: idString(refillBatchId),
+    batchId: refillBatchId ? idString(refillBatchId) : null,
     receiptId: receiptObjectId ? idString(receiptObjectId) : null,
     amountPoisha,
     method,
@@ -764,28 +772,31 @@ export const recordSupplierPayment = async ({
       await assertTenantBusiness(tenantId, session);
       await assertSupplier(supplierBusinessId, tenantId, session);
       await assertActor(actorId, tenantId, session);
-      const batch = await RefillBatch.findOne({
-        _id: refillBatchId,
-        businessId: tenantId,
-        supplierId: supplierBusinessId,
-      }).session(session);
-      if (!batch) throw new NotFoundError('Refill batch was not found for this supplier and business.', 'REFILL_BATCH_NOT_FOUND');
-
-      if (receiptObjectId) {
-        const receipt = await RefillReceipt.findOne({
-          _id: receiptObjectId,
+      if (!isAdvance) {
+        const batch = await RefillBatch.findOne({
+          _id: refillBatchId,
           businessId: tenantId,
           supplierId: supplierBusinessId,
-          batchId: refillBatchId,
         }).session(session);
-        if (!receipt) throw new NotFoundError('Receipt was not found for this supplier batch.', 'RECEIPT_NOT_FOUND');
+        if (!batch) throw new NotFoundError('Refill batch was not found for this supplier and business.', 'REFILL_BATCH_NOT_FOUND');
+
+        if (receiptObjectId) {
+          const receipt = await RefillReceipt.findOne({
+            _id: receiptObjectId,
+            businessId: tenantId,
+            supplierId: supplierBusinessId,
+            batchId: refillBatchId,
+          }).session(session);
+          if (!receipt) throw new NotFoundError('Receipt was not found for this supplier batch.', 'RECEIPT_NOT_FOUND');
+        }
       }
 
       const payment = new SupplierPayment({
         businessId: tenantId,
         supplierId: supplierBusinessId,
-        batchId: refillBatchId,
-        receiptId: receiptObjectId,
+        ...(isAdvance
+          ? { sourceType: 'advance' }
+          : { sourceType: 'refill_batch', batchId: refillBatchId, receiptId: receiptObjectId }),
         idempotencyKey: idempotencyKey.trim(),
         requestHash,
         amountPoisha,
@@ -979,31 +990,51 @@ export const getSupplierAccountSummary = async ({ businessId, supplierId, reques
       { $group: { _id: null, total: { $sum: '$chargePoisha' } } },
     ]).session(session);
     // ONLY the refill stream counts here: payments recorded against refill
-    // batches (sourceType 'refill_batch', type 'payment'). Purchase payments
-    // (sourceType 'purchase') belong to the SEPARATE purchase ledger and must
-    // never net against refill charges — same semantics as report.service's
-    // supplierRefillCredit (ledgers separate, combined: false).
-    const payments = await SupplierPayment.aggregate([
-      { $match: { ...match, sourceType: 'refill_batch', type: 'payment' } },
-      { $group: { _id: null, total: { $sum: '$amountPoisha' } } },
+    // batches (sourceType 'refill_batch', type 'payment') PLUS standalone
+    // plant advances (sourceType 'advance', type 'payment') — an advance is
+    // supplier credit in the same refill stream, applied to charges
+    // oldest-first (FIFO). Purchase payments (sourceType 'purchase') belong
+    // to the SEPARATE purchase ledger and must never net against refill
+    // charges — same semantics as report.service's supplierRefillCredit
+    // (ledgers separate, combined: false).
+    const paymentsBySource = await SupplierPayment.aggregate([
+      { $match: { ...match, sourceType: { $in: ['refill_batch', 'advance'] }, type: 'payment' } },
+      { $group: { _id: '$sourceType', total: { $sum: '$amountPoisha' } } },
     ]).session(session);
+    const paymentTotalFor = (sourceType) => paymentsBySource.find((row) => row._id === sourceType)?.total ?? 0;
 
     const refillChargesPoisha = receipts[0]?.total ?? 0;
     const replacementChargesPoisha = replacements[0]?.total ?? 0;
-    const paymentsPoisha = payments[0]?.total ?? 0;
-    const totals = [refillChargesPoisha, replacementChargesPoisha, paymentsPoisha];
+    const batchPaymentsPoisha = paymentTotalFor('refill_batch');
+    const advancePaymentsPoisha = paymentTotalFor('advance');
+    const paymentsPoisha = batchPaymentsPoisha + advancePaymentsPoisha;
+    const totalChargesPoisha = refillChargesPoisha + replacementChargesPoisha;
+    const totals = [refillChargesPoisha, replacementChargesPoisha, batchPaymentsPoisha, advancePaymentsPoisha, paymentsPoisha, totalChargesPoisha];
     if (!totals.every(Number.isSafeInteger)) {
       throw new ValidationError('Supplier account total exceeds the safe integer poisha range.', 'AMOUNT_TOO_LARGE');
     }
-    const balancePoisha = refillChargesPoisha + replacementChargesPoisha - paymentsPoisha;
+    const balancePoisha = totalChargesPoisha - paymentsPoisha;
     if (!Number.isSafeInteger(balancePoisha)) {
       throw new ValidationError('Supplier balance exceeds the safe integer poisha range.', 'AMOUNT_TOO_LARGE');
     }
+    // FIFO application: batch payments settle charges first (they were
+    // recorded against specific batches); advances settle whatever is
+    // left, oldest charges first. Any advance beyond that stays as a
+    // visible unused credit balance.
+    const advanceAppliedPoisha = Math.min(advancePaymentsPoisha, Math.max(0, totalChargesPoisha - batchPaymentsPoisha));
+    const advanceBalancePoisha = advancePaymentsPoisha - advanceAppliedPoisha;
+    const duePoisha = Math.max(0, totalChargesPoisha - paymentsPoisha);
     return {
       refillChargesPoisha,
       replacementChargesPoisha,
       paymentsPoisha,
       balancePoisha,
+      totalChargesPoisha,
+      batchPaymentsPoisha,
+      advancePaymentsPoisha,
+      advanceAppliedPoisha,
+      advanceBalancePoisha,
+      duePoisha,
     };
   });
 };

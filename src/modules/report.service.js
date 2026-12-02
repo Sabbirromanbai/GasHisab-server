@@ -21,8 +21,9 @@
  *   the Purchase stream of supplier.service `getSupplierBalanceSummary`.
  * - supplierRefillCredit: sum(receipt items.chargePoisha) + sum(
  *   `RefillReplacementReceipt.chargePoisha`) minus sum(`SupplierPayment`
- *   sourceType='refill_batch', type='payment') — the refill.service
- *   `getSupplierAccountSummary` balance, restricted to the refill stream so
+ *   sourceType in ('refill_batch', 'advance'), type='payment') — the
+ *   refill.service `getSupplierAccountSummary` balance, restricted to the
+ *   refill stream (batch payments + standalone plant advances) so
  *   Purchase payments are never netted against refill charges.
  *   Purchase and Refill streams are reported SEPARATELY and NEVER merged.
  * - currentStock: sums of `Stock` fullQty/emptyQty/damagedQty/rejectedQty,
@@ -137,7 +138,7 @@ const supplierStreams = async (tenantId, session) => {
   const purchasePaidPoisha = sumPoisha(payments.filter((p) => p.sourceType === 'purchase').map((p) => p.amountPoisha));
   const refillChargesPoisha = sumPoisha(receipts.flatMap((r) => r.items.map((i) => i.chargePoisha)));
   const refillReplacementChargesPoisha = sumPoisha(replacements.map((r) => r.chargePoisha));
-  const refillPaidPoisha = sumPoisha(payments.filter((p) => p.sourceType === 'refill_batch').map((p) => p.amountPoisha));
+  const refillPaidPoisha = sumPoisha(payments.filter((p) => p.sourceType === 'refill_batch' || p.sourceType === 'advance').map((p) => p.amountPoisha));
   return {
     purchases, payments, receipts, replacements,
     purchaseObligationsPoisha, purchasePaidPoisha,
@@ -341,7 +342,7 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
       const purchasePaid = sumPoisha(streams.payments.filter((r) => String(r.supplierId) === id && r.sourceType === 'purchase').map((r) => r.amountPoisha));
       const charges = sumPoisha(streams.receipts.filter((r) => String(r.supplierId) === id).flatMap((r) => r.items.map((i) => i.chargePoisha)))
         + sumPoisha(streams.replacements.filter((r) => String(r.supplierId) === id).map((r) => r.chargePoisha));
-      const refillPaid = sumPoisha(streams.payments.filter((r) => String(r.supplierId) === id && r.sourceType === 'refill_batch').map((r) => r.amountPoisha));
+      const refillPaid = sumPoisha(streams.payments.filter((r) => String(r.supplierId) === id && (r.sourceType === 'refill_batch' || r.sourceType === 'advance')).map((r) => r.amountPoisha));
       // Purchase due and refill credit stay as separate fields per supplier.
       return { supplierId: id, purchaseDuePoisha: obligations - purchasePaid, refillCreditPoisha: charges - refillPaid, combined: false };
     }).sort((a, b) => (b.purchaseDuePoisha + b.refillCreditPoisha) - (a.purchaseDuePoisha + a.refillCreditPoisha));

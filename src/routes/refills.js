@@ -184,7 +184,10 @@ export const createRefillRouter = (auth) => {
 
   // record a payment to the plant for a refill batch (timing: dispatch |
   // receiving | later; a receiving payment must reference its receipt);
-  // refill payments stay separate from new-cylinder purchase payments
+  // with NO batchId this is a standalone plant ADVANCE (sourceType
+  // 'advance', timing must be 'later', no receipt allowed) that the
+  // supplier account applies to charges oldest-first; refill payments
+  // stay separate from new-cylinder purchase payments
   router.post('/payments', ...tenantWrite, async (req, res, next) => {
     try {
       const body = bodyOf(req);
