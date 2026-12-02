@@ -9,6 +9,7 @@ import { createPurchaseRouter } from './routes/purchases.js';
 import { createSaleRouter } from './routes/sales.js';
 import { createCustomerRouter } from './routes/customers.js';
 import { createSupplierRouter } from './routes/suppliers.js';
+import { createReportRouter } from './routes/reports.js';
 import { createWarehouseRouter } from './routes/warehouses.js';
 import { resolveClientIp } from './security/client-ip.js';
 import { isAllowedUnsafeRequest } from './security/request-origin.js';
@@ -60,6 +61,8 @@ export const createApp = ({ auth, config }) => {
   app.use('/api/sales', createSaleRouter(auth));
   app.use('/api/customers', createCustomerRouter(auth));
   app.use('/api/suppliers', createSupplierRouter(auth));
+  // Dashboard & Reports foundation (Phase 2 Step 9), read-only, tenant-scoped.
+  app.use('/api/reports', createReportRouter(auth));
   app.use('/api/warehouses', createWarehouseRouter(auth));
   // Mount additional business routes above this point; the JSON 404 and error handler must stay last.
   app.use((_req, res) => {
