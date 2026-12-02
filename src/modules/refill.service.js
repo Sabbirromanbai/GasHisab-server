@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
 import { inTransaction, generateRequestHash, runIdempotently } from '../kernel/index.js';
 import Business from './business.model.js';
 import BusinessMember from './business-member.model.js';
@@ -21,21 +22,21 @@ const isPoisha = (value) => Number.isSafeInteger(value) && value >= 0;
 const fingerprint = generateRequestHash;
 
 const requireValue = (value, message) => {
-  if (value === undefined || value === null || value === '') throw new Error(message);
+  if (value === undefined || value === null || value === '') throw new ValidationError(message);
 };
 
 const assertTenantBusiness = async (businessId, session) => {
   const business = await Business.findOne({ _id: businessId, status: 'active' })
     .select('_id')
     .session(session);
-  if (!business) throw new Error('Active business was not found.');
+  if (!business) throw new NotFoundError('Active business was not found.', 'BUSINESS_NOT_FOUND');
 };
 
 const assertSupplier = async (supplierId, businessId, session) => {
   const supplier = await Supplier.findOne({ _id: supplierId, businessId, status: 'active' })
     .select('_id businessId brandAuthorizations')
     .session(session);
-  if (!supplier) throw new Error('Active supplier was not found.');
+  if (!supplier) throw new NotFoundError('Active supplier was not found.', 'SUPPLIER_NOT_FOUND');
   return supplier;
 };
 
@@ -50,13 +51,13 @@ const assertSupplierBrand = (supplier, target) => {
       (brandId && entry.brandId && String(entry.brandId) === String(brandId))
     ),
   );
-  if (!authorized) throw new Error('This supplier is not authorized to refill the requested LPG brand.');
+  if (!authorized) throw new ValidationError('This supplier is not authorized to refill the requested LPG brand.', 'SUPPLIER_BRAND_NOT_AUTHORIZED');
 };
 
 const assertActor = async (actorId, businessId, session) => {
   const actor = await User.exists({ _id: actorId, status: 'active' }).session(session);
   const membership = await BusinessMember.exists({ businessId, userId: actorId, status: 'active' }).session(session);
-  if (!actor || !membership) throw new Error('An active business member was not found.');
+  if (!actor || !membership) throw new NotFoundError('An active business member was not found.', 'ACTOR_NOT_FOUND');
 };
 
 const addStockMovement = (movement) => ({
@@ -130,14 +131,14 @@ export const createRefillRate = async ({
   requireValue(supplierId, 'supplierId is required.');
   requireValue(productId, 'productId is required.');
   requireValue(createdBy, 'createdBy is required.');
-  if (!isPoisha(unitRatePoisha)) throw new Error('Rate must be a non-negative safe integer amount in poisha.');
+  if (!isPoisha(unitRatePoisha)) throw new ValidationError('Rate must be a non-negative safe integer amount in poisha.', 'INVALID_RATE');
 
   const tenantId = toId(businessId);
   const supplierBusinessId = toId(supplierId);
   const productObjectId = toId(productId);
   const actorId = toId(createdBy);
   const startsAt = new Date(effectiveFrom);
-  if (Number.isNaN(startsAt.getTime())) throw new Error('effectiveFrom must be a valid date.');
+  if (Number.isNaN(startsAt.getTime())) throw new ValidationError('effectiveFrom must be a valid date.', 'INVALID_DATE');
 
   return inTransaction(async (session) => {
     await assertTenantBusiness(tenantId, session);
@@ -150,7 +151,7 @@ export const createRefillRate = async ({
       businessId: tenantId,
       status: 'active',
     }).session(session);
-    if (!product) throw new Error('Active product was not found in this business.');
+    if (!product) throw new NotFoundError('Active product was not found in this business.', 'PRODUCT_NOT_FOUND');
     assertSupplierBrand(supplier, product);
 
     const rate = new RefillRate({
@@ -180,23 +181,23 @@ export const dispatchRefillBatch = async ({
   requireValue(supplierId, 'supplierId is required.');
   requireValue(dispatchNumber?.trim(), 'dispatchNumber is required.');
   requireValue(createdBy, 'createdBy is required.');
-  if (!Array.isArray(items) || items.length === 0) throw new Error('At least one product is required.');
+  if (!Array.isArray(items) || items.length === 0) throw new ValidationError('At least one product is required.', 'INVALID_ITEMS');
 
   const tenantId = toId(businessId);
   const supplierBusinessId = toId(supplierId);
   const actorId = toId(createdBy);
   const dispatchedDate = new Date(dispatchedAt);
-  if (Number.isNaN(dispatchedDate.getTime())) throw new Error('dispatchedAt must be a valid date.');
+  if (Number.isNaN(dispatchedDate.getTime())) throw new ValidationError('dispatchedAt must be a valid date.', 'INVALID_DATE');
 
   const requestedItems = items.map(({ productId, quantity }) => {
     requireValue(productId, 'Every batch item requires a productId.');
     if (!Number.isSafeInteger(quantity) || quantity < 1) {
-      throw new Error('Dispatch quantities must be positive whole numbers.');
+      throw new ValidationError('Dispatch quantities must be positive whole numbers.', 'INVALID_QUANTITY');
     }
     return { productId: toId(productId), quantity };
   });
   if (new Set(requestedItems.map(({ productId }) => idString(productId))).size !== requestedItems.length) {
-    throw new Error('A product may appear only once in a refill batch.');
+    throw new ValidationError('A product may appear only once in a refill batch.', 'INVALID_ITEMS');
   }
 
   const requestHash = fingerprint({
@@ -230,12 +231,12 @@ export const dispatchRefillBatch = async ({
         status: 'active',
       }).session(session);
       if (products.length !== requestedItems.length) {
-        throw new Error('Every refill product must be active and owned by this business.');
+        throw new NotFoundError('Every refill product must be active and owned by this business.', 'PRODUCT_NOT_FOUND');
       }
 
       const productById = new Map(products.map((product) => [idString(product._id), product]));
       const brandSet = new Set(products.map((product) => product.brand));
-      if (brandSet.size !== 1) throw new Error('A refill batch can contain only one registered LPG brand.');
+      if (brandSet.size !== 1) throw new ValidationError('A refill batch can contain only one registered LPG brand.', 'SINGLE_BRAND_REQUIRED');
       assertSupplierBrand(supplier, products[0]);
 
       const snapshots = [];
@@ -251,7 +252,7 @@ export const dispatchRefillBatch = async ({
         })
           .sort({ effectiveFrom: -1 })
           .session(session);
-        if (!rate) throw new Error('No effective refill rate exists for a batch product and supplier.');
+        if (!rate) throw new ValidationError('No effective refill rate exists for a batch product and supplier.', 'REFILL_RATE_NOT_FOUND');
 
         snapshots.push({
           productId: product._id,
@@ -285,7 +286,7 @@ export const dispatchRefillBatch = async ({
           { session, runValidators: true },
         );
         if (stockUpdate.matchedCount !== 1) {
-          throw new Error('Insufficient empty-cylinder stock to dispatch the refill batch.');
+          throw new ConflictError('Insufficient empty-cylinder stock to dispatch the refill batch.', 'INSUFFICIENT_EMPTY_STOCK');
         }
         dispatchMovements.push(addStockMovement({
           businessId: tenantId,
@@ -318,26 +319,26 @@ export const recordRefillReceipt = async ({
   requireValue(batchId, 'batchId is required.');
   requireValue(idempotencyKey?.trim(), 'idempotencyKey is required.');
   requireValue(receivedBy, 'receivedBy is required.');
-  if (!Array.isArray(items) || items.length === 0) throw new Error('At least one receipt item is required.');
+  if (!Array.isArray(items) || items.length === 0) throw new ValidationError('At least one receipt item is required.', 'INVALID_ITEMS');
 
   const tenantId = toId(businessId);
   const refillBatchId = toId(batchId);
   const actorId = toId(receivedBy);
   const receivedDate = new Date(receivedAt);
-  if (Number.isNaN(receivedDate.getTime())) throw new Error('receivedAt must be a valid date.');
+  if (Number.isNaN(receivedDate.getTime())) throw new ValidationError('receivedAt must be a valid date.', 'INVALID_DATE');
 
   const requestedItems = items.map(({ batchItemId, fullQty = 0, rejectedQty = 0, damagedQty = 0 }) => {
     requireValue(batchItemId, 'Every receipt item requires a batchItemId.');
     if (![fullQty, rejectedQty, damagedQty].every(isWholeQuantity)) {
-      throw new Error('Received, rejected, and damaged quantities must be non-negative whole numbers.');
+      throw new ValidationError('Received, rejected, and damaged quantities must be non-negative whole numbers.', 'INVALID_QUANTITY');
     }
     if (fullQty + rejectedQty + damagedQty === 0) {
-      throw new Error('Every receipt item must contain at least one cylinder.');
+      throw new ValidationError('Every receipt item must contain at least one cylinder.', 'INVALID_QUANTITY');
     }
     return { batchItemId: toId(batchItemId), fullQty, rejectedQty, damagedQty };
   });
   if (new Set(requestedItems.map(({ batchItemId }) => idString(batchItemId))).size !== requestedItems.length) {
-    throw new Error('A batch item may appear only once in a receipt.');
+    throw new ValidationError('A batch item may appear only once in a receipt.', 'INVALID_ITEMS');
   }
 
   const requestHash = fingerprint({
@@ -362,7 +363,7 @@ export const recordRefillReceipt = async ({
     work: async (session) => {
       const prior = await RefillReceipt.findOne(filter).select('+requestHash').session(session);
       if (prior) {
-        if (prior.requestHash !== requestHash) throw new Error('Idempotency key was reused with different receipt data.');
+        if (prior.requestHash !== requestHash) throw new ConflictError('Idempotency key was reused with different receipt data.', 'IDEMPOTENCY_CONFLICT');
         return RefillReceipt.findOne(filter).session(session);
       }
 
@@ -370,20 +371,20 @@ export const recordRefillReceipt = async ({
       await assertActor(actorId, tenantId, session);
       const batch = await RefillBatch.findOne({ _id: refillBatchId, businessId: tenantId }).session(session);
       if (!batch || batch.status === 'received') {
-        throw new Error('An open refill batch was not found for this business.');
+        throw new NotFoundError('An open refill batch was not found for this business.', 'REFILL_BATCH_NOT_FOUND');
       }
 
       const receiptItems = [];
       for (const requested of requestedItems) {
         const batchItem = batch.items.id(requested.batchItemId);
-        if (!batchItem) throw new Error('Receipt item does not belong to the selected batch.');
+        if (!batchItem) throw new ValidationError('Receipt item does not belong to the selected batch.', 'INVALID_ITEMS');
 
         const totalQty = requested.fullQty + requested.rejectedQty + requested.damagedQty;
         if (!Number.isSafeInteger(totalQty) || totalQty > batchItem.dispatchedQty - batchItem.receivedQty) {
-          throw new Error('Receipt quantity exceeds the remaining dispatch quantity.');
+          throw new ConflictError('Receipt quantity exceeds the remaining dispatch quantity.', 'RECEIPT_EXCEEDS_DISPATCH');
         }
         const chargePoisha = requested.fullQty * batchItem.unitRatePoisha;
-        if (!isPoisha(chargePoisha)) throw new Error('Receipt charge exceeds the safe integer range.');
+        if (!isPoisha(chargePoisha)) throw new ValidationError('Receipt charge exceeds the safe integer range.', 'AMOUNT_TOO_LARGE');
 
         batchItem.receivedQty += totalQty;
         receiptItems.push({
@@ -450,11 +451,11 @@ export const resolveRefillIssue = async ({
   requireValue(receiptItemId, 'receiptItemId is required.');
   requireValue(idempotencyKey?.trim(), 'idempotencyKey is required.');
   requireValue(resolvedBy, 'resolvedBy is required.');
-  if (!Number.isSafeInteger(quantity) || quantity < 1) throw new Error('Resolution quantity must be a positive whole number.');
-  if (!['rejected', 'damaged'].includes(condition)) throw new Error('Issue condition must be rejected or damaged.');
-  if (!['replace', 'return', 'hold'].includes(action)) throw new Error('Issue action must be replace, return, or hold.');
+  if (!Number.isSafeInteger(quantity) || quantity < 1) throw new ValidationError('Resolution quantity must be a positive whole number.', 'INVALID_QUANTITY');
+  if (!['rejected', 'damaged'].includes(condition)) throw new ValidationError('Issue condition must be rejected or damaged.', 'INVALID_CONDITION');
+  if (!['replace', 'return', 'hold'].includes(action)) throw new ValidationError('Issue action must be replace, return, or hold.', 'INVALID_ACTION');
   if (replacementChargePoisha !== undefined && (!isPoisha(replacementChargePoisha) || action !== 'replace')) {
-    throw new Error('An optional replacement charge must be safe integer poisha and apply only to replacements.');
+    throw new ValidationError('An optional replacement charge must be safe integer poisha and apply only to replacements.', 'INVALID_REPLACEMENT_CHARGE');
   }
 
   const tenantId = toId(businessId);
@@ -485,16 +486,16 @@ export const resolveRefillIssue = async ({
     work: async (session) => {
       const prior = await RefillIssueResolution.findOne(filter).select('+requestHash').session(session);
       if (prior) {
-        if (prior.requestHash !== requestHash) throw new Error('Idempotency key was reused with different resolution data.');
+        if (prior.requestHash !== requestHash) throw new ConflictError('Idempotency key was reused with different resolution data.', 'IDEMPOTENCY_CONFLICT');
         return RefillIssueResolution.findOne(filter).session(session);
       }
 
       await assertTenantBusiness(tenantId, session);
       await assertActor(actorId, tenantId, session);
       const receipt = await RefillReceipt.findOne({ _id: refillReceiptId, businessId: tenantId }).session(session);
-      if (!receipt) throw new Error('Receipt was not found in this business.');
+      if (!receipt) throw new NotFoundError('Receipt was not found in this business.', 'RECEIPT_NOT_FOUND');
       const receiptItem = receipt.items.id(itemId);
-      if (!receiptItem) throw new Error('Receipt item was not found.');
+      if (!receiptItem) throw new NotFoundError('Receipt item was not found.', 'RECEIPT_ITEM_NOT_FOUND');
 
       const defectQty = receiptItem[`${condition}Qty`];
       const priorResolutions = await RefillIssueResolution.find({
@@ -522,10 +523,10 @@ export const resolveRefillIssue = async ({
 
       if (supersedesResolutionId) {
         if (!superseded || superseded.action !== 'hold' || remainingFor(superseded) < quantity) {
-          throw new Error('Only currently held cylinders can be reclassified, up to their held quantity.');
+          throw new ConflictError('Only currently held cylinders can be reclassified, up to their held quantity.', 'RESOLUTION_CONFLICT');
         }
       } else if (quantity > defectQty - currentlyAllocated) {
-        throw new Error('Resolution quantity exceeds the remaining rejected or damaged cylinders.');
+        throw new ConflictError('Resolution quantity exceeds the remaining rejected or damaged cylinders.', 'RESOLUTION_EXCEEDS_REMAINING');
       }
 
       // This shared write makes concurrent resolutions re-check the same receipt quantities.
@@ -534,7 +535,7 @@ export const resolveRefillIssue = async ({
         { $inc: { resolutionRevision: 1 } },
         { session },
       );
-      if (batchUpdate.matchedCount !== 1) throw new Error('The receipt batch was not found in this business.');
+      if (batchUpdate.matchedCount !== 1) throw new NotFoundError('The receipt batch was not found in this business.', 'REFILL_BATCH_NOT_FOUND');
 
       const stockBucket = condition;
       if (action === 'return') {
@@ -546,7 +547,7 @@ export const resolveRefillIssue = async ({
           { session, runValidators: true },
         );
         if (stockUpdate.matchedCount !== 1) {
-          throw new Error('Tracked rejected or damaged stock is insufficient for this resolution.');
+          throw new ConflictError('Tracked rejected or damaged stock is insufficient for this resolution.', 'INSUFFICIENT_STOCK');
         }
 
         const movements = [addStockMovement({
@@ -599,14 +600,14 @@ export const recordReplacementReceipt = async ({
   requireValue(resolutionId, 'resolutionId is required.');
   requireValue(idempotencyKey?.trim(), 'idempotencyKey is required.');
   requireValue(receivedBy, 'receivedBy is required.');
-  if (!Number.isSafeInteger(quantity) || quantity < 1) throw new Error('Replacement quantity must be a positive whole number.');
-  if (!isPoisha(chargePoisha)) throw new Error('Replacement charge must be a non-negative safe integer in poisha.');
+  if (!Number.isSafeInteger(quantity) || quantity < 1) throw new ValidationError('Replacement quantity must be a positive whole number.', 'INVALID_QUANTITY');
+  if (!isPoisha(chargePoisha)) throw new ValidationError('Replacement charge must be a non-negative safe integer in poisha.', 'INVALID_CHARGE');
 
   const tenantId = toId(businessId);
   const replacementResolutionId = toId(resolutionId);
   const actorId = toId(receivedBy);
   const receivedDate = new Date(receivedAt);
-  if (Number.isNaN(receivedDate.getTime())) throw new Error('receivedAt must be a valid date.');
+  if (Number.isNaN(receivedDate.getTime())) throw new ValidationError('receivedAt must be a valid date.', 'INVALID_DATE');
   const requestHash = fingerprint({
     businessId: idString(tenantId),
     resolutionId: idString(replacementResolutionId),
@@ -628,7 +629,7 @@ export const recordReplacementReceipt = async ({
     work: async (session) => {
       const prior = await RefillReplacementReceipt.findOne(filter).select('+requestHash').session(session);
       if (prior) {
-        if (prior.requestHash !== requestHash) throw new Error('Idempotency key was reused with different replacement data.');
+        if (prior.requestHash !== requestHash) throw new ConflictError('Idempotency key was reused with different replacement data.', 'IDEMPOTENCY_CONFLICT');
         return RefillReplacementReceipt.findOne(filter).session(session);
       }
       await assertTenantBusiness(tenantId, session);
@@ -638,14 +639,14 @@ export const recordReplacementReceipt = async ({
         businessId: tenantId,
         action: 'replace',
       }).session(session);
-      if (!resolution) throw new Error('A replacement resolution was not found in this business.');
+      if (!resolution) throw new NotFoundError('A replacement resolution was not found in this business.', 'RESOLUTION_NOT_FOUND');
 
       const existing = await RefillReplacementReceipt.aggregate([
         { $match: { businessId: tenantId, resolutionId: replacementResolutionId } },
         { $group: { _id: null, quantity: { $sum: '$quantity' } } },
       ]).session(session);
       const receivedQty = existing[0]?.quantity ?? 0;
-      if (quantity > resolution.quantity - receivedQty) throw new Error('Replacement quantity exceeds the unresolved replacement quantity.');
+      if (quantity > resolution.quantity - receivedQty) throw new ConflictError('Replacement quantity exceeds the unresolved replacement quantity.', 'REPLACEMENT_EXCEEDS_REMAINING');
 
       const decrement = resolution.condition === 'rejected' ? 'rejectedQty' : 'damagedQty';
       const stockUpdate = await Stock.updateOne(
@@ -653,7 +654,7 @@ export const recordReplacementReceipt = async ({
         { $inc: { [decrement]: -quantity, fullQty: quantity } },
         { session, runValidators: true },
       );
-      if (stockUpdate.matchedCount !== 1) throw new Error('Tracked defective stock is insufficient for this replacement receipt.');
+      if (stockUpdate.matchedCount !== 1) throw new ConflictError('Tracked defective stock is insufficient for this replacement receipt.', 'INSUFFICIENT_STOCK');
 
       const [replacementReceipt] = await RefillReplacementReceipt.create([{
         businessId: tenantId,
@@ -719,11 +720,11 @@ export const recordSupplierPayment = async ({
   requireValue(idempotencyKey?.trim(), 'idempotencyKey is required.');
   requireValue(paidBy, 'paidBy is required.');
   if (!Number.isSafeInteger(amountPoisha) || amountPoisha < 1) {
-    throw new Error('Supplier payment must be a positive safe integer amount in poisha.');
+    throw new ValidationError('Supplier payment must be a positive safe integer amount in poisha.', 'INVALID_AMOUNT');
   }
-  if (!['cash', 'bkash', 'nagad', 'bank', 'other'].includes(method)) throw new Error('Unsupported supplier payment method.');
-  if (!['dispatch', 'receiving', 'later'].includes(timing)) throw new Error('Payment timing must be dispatch, receiving, or later.');
-  if (timing === 'receiving' && !receiptId) throw new Error('A receiving-time supplier payment must reference its receipt.');
+  if (!['cash', 'bkash', 'nagad', 'bank', 'other'].includes(method)) throw new ValidationError('Unsupported supplier payment method.', 'INVALID_METHOD');
+  if (!['dispatch', 'receiving', 'later'].includes(timing)) throw new ValidationError('Payment timing must be dispatch, receiving, or later.', 'INVALID_TIMING');
+  if (timing === 'receiving' && !receiptId) throw new ValidationError('A receiving-time supplier payment must reference its receipt.', 'RECEIPT_REQUIRED');
 
   const tenantId = toId(businessId);
   const supplierBusinessId = toId(supplierId);
@@ -756,7 +757,7 @@ export const recordSupplierPayment = async ({
     work: async (session) => {
       const prior = await SupplierPayment.findOne(filter).select('+requestHash').session(session);
       if (prior) {
-        if (prior.requestHash !== requestHash) throw new Error('Idempotency key was reused with different payment data.');
+        if (prior.requestHash !== requestHash) throw new ConflictError('Idempotency key was reused with different payment data.', 'IDEMPOTENCY_CONFLICT');
         return SupplierPayment.findOne(filter).session(session);
       }
 
@@ -768,7 +769,7 @@ export const recordSupplierPayment = async ({
         businessId: tenantId,
         supplierId: supplierBusinessId,
       }).session(session);
-      if (!batch) throw new Error('Refill batch was not found for this supplier and business.');
+      if (!batch) throw new NotFoundError('Refill batch was not found for this supplier and business.', 'REFILL_BATCH_NOT_FOUND');
 
       if (receiptObjectId) {
         const receipt = await RefillReceipt.findOne({
@@ -777,7 +778,7 @@ export const recordSupplierPayment = async ({
           supplierId: supplierBusinessId,
           batchId: refillBatchId,
         }).session(session);
-        if (!receipt) throw new Error('Receipt was not found for this supplier batch.');
+        if (!receipt) throw new NotFoundError('Receipt was not found for this supplier batch.', 'RECEIPT_NOT_FOUND');
       }
 
       const payment = new SupplierPayment({
@@ -832,11 +833,11 @@ export const getSupplierAccountSummary = async ({ businessId, supplierId, reques
     const paymentsPoisha = payments[0]?.total ?? 0;
     const totals = [refillChargesPoisha, replacementChargesPoisha, paymentsPoisha];
     if (!totals.every(Number.isSafeInteger)) {
-      throw new Error('Supplier account total exceeds the safe integer poisha range.');
+      throw new ValidationError('Supplier account total exceeds the safe integer poisha range.', 'AMOUNT_TOO_LARGE');
     }
     const balancePoisha = refillChargesPoisha + replacementChargesPoisha - paymentsPoisha;
     if (!Number.isSafeInteger(balancePoisha)) {
-      throw new Error('Supplier balance exceeds the safe integer poisha range.');
+      throw new ValidationError('Supplier balance exceeds the safe integer poisha range.', 'AMOUNT_TOO_LARGE');
     }
     return {
       refillChargesPoisha,

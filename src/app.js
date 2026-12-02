@@ -9,6 +9,7 @@ import { createPurchaseRouter } from './routes/purchases.js';
 import { createSaleRouter } from './routes/sales.js';
 import { createCustomerRouter } from './routes/customers.js';
 import { createSupplierRouter } from './routes/suppliers.js';
+import { createRefillBatchRouter, createRefillRateRouter, createRefillRouter } from './routes/refills.js';
 import { createReportRouter } from './routes/reports.js';
 import { createWarehouseRouter } from './routes/warehouses.js';
 import { resolveClientIp } from './security/client-ip.js';
@@ -61,6 +62,11 @@ export const createApp = ({ auth, config }) => {
   app.use('/api/sales', createSaleRouter(auth));
   app.use('/api/customers', createCustomerRouter(auth));
   app.use('/api/suppliers', createSupplierRouter(auth));
+  // Refill workflow (core): rates, batch dispatch/receipts, issue resolutions,
+  // replacement receipts, supplier payments and refill account — tenant-scoped.
+  app.use('/api/refill-rates', createRefillRateRouter(auth));
+  app.use('/api/refill-batches', createRefillBatchRouter(auth));
+  app.use('/api/refills', createRefillRouter(auth));
   // Dashboard & Reports foundation (Phase 2 Step 9), read-only, tenant-scoped.
   app.use('/api/reports', createReportRouter(auth));
   app.use('/api/warehouses', createWarehouseRouter(auth));
