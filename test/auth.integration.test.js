@@ -94,7 +94,7 @@ after(async () => {
   }
   if (mongoose.connection.readyState === 1) {
     const db = mongoose.connection.db;
-    await Promise.all(['users', 'account', 'session', 'verification', 'rateLimit', 'businesses', 'businessmembers']
+    await Promise.all(['users', 'account', 'session', 'verification', 'rateLimit', 'businesses', 'businessmembers', 'subscriptions', 'subscriptionpayments']
       .map(async (name) => {
         const exists = await db.listCollections({ name }, { nameOnly: true }).hasNext();
         if (exists) await db.collection(name).deleteMany({});

@@ -48,6 +48,27 @@ export const createAuthConfig = (env = process.env) => {
     throw new Error('AUTH_SIGNUP_ENABLED must be "true" or "false".');
   }
   const signUpEnabled = signUpEnabledRaw === 'true';
+  // UddoktaPay (subscription payments) is OPTIONAL: both values or neither.
+  // Absent must never break boot — checkout then answers 503
+  // PAYMENT_NOT_CONFIGURED and dealers pay manually instead. A half-set
+  // pair is a deployment typo and fails closed like every other typo here.
+  const uddoktapayUrlRaw = env.UDDOKTAPAY_API_URL?.trim();
+  const uddoktapayKeyRaw = env.UDDOKTAPAY_API_KEY?.trim();
+  if (Boolean(uddoktapayUrlRaw) !== Boolean(uddoktapayKeyRaw)) {
+    throw new Error('UDDOKTAPAY_API_URL and UDDOKTAPAY_API_KEY must be set together.');
+  }
+  let uddoktapay = null;
+  if (uddoktapayUrlRaw) {
+    let parsed;
+    try { parsed = new URL(uddoktapayUrlRaw); } catch { throw new Error('UDDOKTAPAY_API_URL must be a valid URL.'); }
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+      throw new Error('UDDOKTAPAY_API_URL must be an HTTP(S) URL without credentials.');
+    }
+    if (production && parsed.protocol !== 'https:') {
+      throw new Error('UDDOKTAPAY_API_URL must use HTTPS in production.');
+    }
+    uddoktapay = { apiUrl: uddoktapayUrlRaw.replace(/\/+$/, ''), apiKey: uddoktapayKeyRaw };
+  }
   return {
     secret,
     baseURL,
@@ -56,6 +77,7 @@ export const createAuthConfig = (env = process.env) => {
     environment,
     trustedProxyHops,
     signUpEnabled,
+    uddoktapay,
     // Production supports a separately hosted Next.js origin; Secure is also required below.
     cookieSameSite: production ? 'none' : 'lax',
   };

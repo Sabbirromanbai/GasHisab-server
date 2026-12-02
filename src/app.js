@@ -13,6 +13,8 @@ import { createRefillBatchRouter, createRefillRateRouter, createRefillRouter } f
 import { createReportRouter } from './routes/reports.js';
 import { createExpenseCategoryRouter, createExpenseRouter } from './routes/expenses.js';
 import { createWarehouseRouter } from './routes/warehouses.js';
+import { createAdminSubscriptionRouter, createSubscriptionRouter } from './routes/subscriptions.js';
+import { createUddoktaPayClient } from './modules/uddoktapay.client.js';
 import { resolveClientIp } from './security/client-ip.js';
 import { isAllowedUnsafeRequest } from './security/request-origin.js';
 
@@ -74,6 +76,22 @@ export const createApp = ({ auth, config }) => {
   // Dashboard & Reports foundation (Phase 2 Step 9), read-only, tenant-scoped.
   app.use('/api/reports', createReportRouter(auth));
   app.use('/api/warehouses', createWarehouseRouter(auth));
+  // Subscription & Billing (platform SaaS layer). The gateway client is
+  // injectable through config (`config.uddoktapayClient`, used by tests);
+  // otherwise it is built from the optional UDDOKTAPAY_* env pair — absent
+  // env means an unconfigured client and checkout answers 503.
+  const uddoktapayGateway = config.uddoktapayClient ?? createUddoktaPayClient(config.uddoktapay ?? {});
+  const frontendOrigin = config.allowedOrigins.find((origin) => origin !== config.baseURL) ?? config.baseURL;
+  const subscriptionCheckoutUrls = {
+    redirectUrl: `${frontendOrigin}/dashboard/billing?payment=success`,
+    cancelUrl: `${frontendOrigin}/dashboard/billing?payment=cancelled`,
+    webhookUrl: `${config.baseURL}/api/subscription/webhook`,
+  };
+  app.use('/api/subscription', createSubscriptionRouter(auth, {
+    gateway: uddoktapayGateway,
+    checkoutUrls: subscriptionCheckoutUrls,
+  }));
+  app.use('/api/admin', createAdminSubscriptionRouter(auth));
   // Mount additional business routes above this point; the JSON 404 and error handler must stay last.
   app.use((_req, res) => {
     res.status(404).json({ error: 'Not found.' });

@@ -1,6 +1,7 @@
 import Business from './business.model.js';
 import BusinessMember from './business-member.model.js';
 import User from './user.model.js';
+import { createTrialSubscription } from './subscription.service.js';
 import {
   AuthenticationError,
   ConflictError,
@@ -138,6 +139,12 @@ export const createBusiness = async ({ name, slug, contact, address, createdBy }
       ],
       { session, ordered: true },
     );
+
+    // Every new business starts with its FIRST MONTH FREE: create the
+    // subscription trial in the SAME transaction, so a business can never
+    // exist without its billing row (or roll back leaving one behind).
+    // The creation response shape is unchanged.
+    await createTrialSubscription({ businessId: business._id, session, now: business.createdAt ?? new Date() });
 
     return business;
   });
