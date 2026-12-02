@@ -40,6 +40,14 @@ export const createAuthConfig = (env = process.env) => {
   if (!Number.isInteger(trustedProxyHops) || trustedProxyHops < 0 || trustedProxyHops > 5) {
     throw new Error('TRUST_PROXY_HOPS must be an integer between 0 and 5.');
   }
+  // Public email+password sign-up stays OFF unless explicitly enabled.
+  // Fail closed on typos, the same way NODE_ENV is handled above: an
+  // unrecognised value must never silently open (or silently close) sign-up.
+  const signUpEnabledRaw = env.AUTH_SIGNUP_ENABLED?.trim().toLowerCase();
+  if (signUpEnabledRaw !== undefined && !['true', 'false'].includes(signUpEnabledRaw)) {
+    throw new Error('AUTH_SIGNUP_ENABLED must be "true" or "false".');
+  }
+  const signUpEnabled = signUpEnabledRaw === 'true';
   return {
     secret,
     baseURL,
@@ -47,6 +55,7 @@ export const createAuthConfig = (env = process.env) => {
     production,
     environment,
     trustedProxyHops,
+    signUpEnabled,
     // Production supports a separately hosted Next.js origin; Secure is also required below.
     cookieSameSite: production ? 'none' : 'lax',
   };
@@ -74,7 +83,10 @@ export const createBetterAuth = ({ db, mongoClient, config }) => {
     },
     emailAndPassword: {
       enabled: true,
-      disableSignUp: true,
+      // Sign-up opens only when the validated config explicitly enables it
+      // (AUTH_SIGNUP_ENABLED=true). Hand-built configs without the flag —
+      // including older tests — keep sign-up disabled (fail closed).
+      disableSignUp: config.signUpEnabled !== true,
       minPasswordLength: 12,
       maxPasswordLength: 128,
     },
@@ -85,11 +97,19 @@ export const createBetterAuth = ({ db, mongoClient, config }) => {
           // Prevent suspended accounts from receiving new sessions, in addition to API checks.
           before: async (session) => {
             if (!mongoose.isValidObjectId(session.userId)) return false;
-            const activeUser = await db.collection('users').findOne({
+            const user = await db.collection('users').findOne({
               _id: new mongoose.Types.ObjectId(session.userId),
-              status: 'active',
-            }, { projection: { _id: 1 } });
-            return activeUser ? undefined : false;
+            }, { projection: { _id: 1, status: 1 } });
+            // Sign-up creates the user and its first session inside ONE
+            // mongo-adapter transaction, so this outside-transaction read
+            // cannot see the just-created user yet (it previously aborted
+            // every sign-up session with FAILED_TO_CREATE_SESSION). A
+            // missing user here can only be that in-flight sign-up: allow
+            // it. An existing non-active user is still blocked, and the
+            // session update hook below plus API auth checks keep
+            // enforcing suspension on every later request.
+            if (!user) return undefined;
+            return user.status === 'active' ? undefined : false;
           },
         },
         // Invalidate existing sessions when user is suspended.
@@ -109,7 +129,11 @@ export const createBetterAuth = ({ db, mongoClient, config }) => {
     rateLimit: {
       enabled: true,
       storage: 'database',
-      customRules: { '/sign-in/email': { window: 60, max: 10 } },
+      customRules: {
+        '/sign-in/email': { window: 60, max: 10 },
+        // Same ceiling for the sign-up endpoint now that it can be enabled.
+        '/sign-up/email': { window: 60, max: 10 },
+      },
     },
     advanced: {
       useSecureCookies: config.production,
