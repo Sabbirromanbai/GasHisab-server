@@ -23,7 +23,7 @@ import BusinessMember from './business-member.model.js';
 import Subscription from './subscription.model.js';
 import SubscriptionPayment from './subscription-payment.model.js';
 import User from './user.model.js';
-import { AppError, NotFoundError, ValidationError } from '../errors.js';
+import { AppError, ConflictError, NotFoundError, ValidationError } from '../errors.js';
 import { fromTaka, inTransaction, requireObjectId } from '../kernel/index.js';
 import { getSubscriptionPlan, priceForMonths } from './subscription-plans.js';
 
@@ -119,12 +119,12 @@ export const ensureSubscription = async (businessId, { session, now = new Date()
   }
 };
 
-const effectiveStatus = (subscription, now) => {
+export const effectiveStatus = (subscription, now) => {
   if (now.getTime() >= subscription.currentPeriodEnd.getTime()) return 'expired';
   return subscription.status === 'trial' ? 'trial' : 'active';
 };
 
-const toSubscriptionDto = (subscription, now) => {
+export const toSubscriptionDto = (subscription, now) => {
   const status = effectiveStatus(subscription, now);
   return {
     status,
@@ -155,7 +155,7 @@ export const getSubscription = async ({ businessId, now = new Date() } = {}) => 
 
 // ---------- payments ----------
 
-const toPaymentDto = (payment) => ({
+export const toPaymentDto = (payment) => ({
   transactionId: payment.transactionId,
   amountPoisha: payment.amountPoisha,
   months: payment.months,
@@ -164,6 +164,12 @@ const toPaymentDto = (payment) => ({
   gatewayInvoiceId: payment.gatewayInvoiceId,
   gatewayMethod: payment.gatewayMethod,
   note: payment.note,
+  // Manual-payment claim fields (null/'none' for gateway + manual rows).
+  trxId: payment.trxId ?? null,
+  senderNumber: payment.senderNumber ?? null,
+  claimStatus: payment.claimStatus ?? 'none',
+  reviewedAt: payment.reviewedAt ?? null,
+  reviewNote: payment.reviewNote ?? null,
   createdAt: payment.createdAt,
   completedAt: payment.completedAt,
 });
@@ -239,10 +245,12 @@ export const startCheckout = async ({
 /**
  * Complete a pending payment and extend the subscription. Idempotent:
  * completing an already-completed transaction is a no-op that reports
- * `alreadyCompleted: true` and never extends twice.
+ * `alreadyCompleted: true` and never extends twice. An active caller
+ * transaction session may be passed (claim approval joins it, so the
+ * claim review and the completion commit or roll back together).
  */
 export const completeSubscriptionPayment = async ({
-  transactionId, gatewayInvoiceId, gatewayMethod, now = new Date(),
+  transactionId, gatewayInvoiceId, gatewayMethod, now = new Date(), session: callerSession,
 } = {}) => inTransaction(async (session) => {
   const payment = await SubscriptionPayment.findOne({ transactionId }).session(session);
   if (!payment) throw new NotFoundError('Subscription payment was not found.', 'SUBSCRIPTION_PAYMENT_NOT_FOUND');
@@ -268,7 +276,7 @@ export const completeSubscriptionPayment = async ({
   await payment.save({ session });
 
   return { payment: toPaymentDto(payment.toObject()), alreadyCompleted: false };
-});
+}, { session: callerSession });
 
 const markPaymentFailed = async (transactionId) => {
   await SubscriptionPayment.updateOne(
@@ -360,4 +368,72 @@ export const adminExtendSubscription = async ({ businessId, months, note, adminI
   const { payment } = await completeSubscriptionPayment({ transactionId, now });
   const subscription = await getSubscription({ businessId: tenantId, now });
   return { subscription, payment };
+};
+
+// ---------- manual payment claims (dealer -> super-admin approval) ----------
+
+export const CLAIM_METHODS = Object.freeze(['bkash', 'nagad', 'rocket']);
+const TRX_ID_PATTERN = /^[A-Z0-9]{6,20}$/;
+const BD_MOBILE_PATTERN = /^01\d{9}$/;
+
+/**
+ * Submit a manual wallet payment claim: the dealer already sent money to
+ * the platform owner's bKash/Nagad/Rocket number and now reports the
+ * wallet transaction id + the number they sent from. The amount ALWAYS
+ * comes from the server plan config for the chosen duration — the client
+ * never names a price. The payment stays `pending` with
+ * `claimStatus: 'pending'` until a platform super-admin approves it
+ * (see admin.service); nothing extends on submission.
+ *
+ * A wallet TrxID can be claimed exactly once across the whole platform:
+ * a friendly pre-check gives the typed 409, and the partial unique index
+ * is the atomic backstop for races.
+ */
+export const createPaymentClaim = async ({
+  businessId, actorId, months, method, trxId, senderNumber, now = new Date(),
+} = {}) => {
+  const tenantId = requireTenant(businessId);
+  const plan = getSubscriptionPlan(months);
+  if (!plan) {
+    throw new ValidationError('Subscription duration must be 1, 6, or 12 months.', 'INVALID_SUBSCRIPTION_MONTHS');
+  }
+  if (!CLAIM_METHODS.includes(method)) {
+    throw new ValidationError('Payment method must be one of: bkash, nagad, rocket.', 'INVALID_CLAIM_METHOD');
+  }
+  const cleanTrxId = typeof trxId === 'string' ? trxId.trim().toUpperCase() : '';
+  if (!TRX_ID_PATTERN.test(cleanTrxId)) {
+    throw new ValidationError('Transaction ID must be 6-20 letters or digits.', 'INVALID_TRX_ID');
+  }
+  const cleanSenderNumber = typeof senderNumber === 'string' ? senderNumber.trim() : '';
+  if (!BD_MOBILE_PATTERN.test(cleanSenderNumber)) {
+    throw new ValidationError('Sender number must be a valid mobile number (01XXXXXXXXX).', 'INVALID_SENDER_NUMBER');
+  }
+  await requireActiveBusiness(tenantId, null);
+  const actor = await requireActor(actorId, tenantId, null);
+  await ensureSubscription(tenantId, { now });
+
+  const existing = await SubscriptionPayment.findOne({ trxId: cleanTrxId }).select('_id').lean();
+  if (existing) {
+    throw new ConflictError('This transaction ID has already been submitted.', 'CLAIM_DUPLICATE');
+  }
+  try {
+    const payment = await SubscriptionPayment.create({
+      businessId: tenantId,
+      transactionId: newTransactionId(),
+      months: plan.months,
+      amountPoisha: plan.amountPoisha,
+      status: 'pending',
+      method,
+      trxId: cleanTrxId,
+      senderNumber: cleanSenderNumber,
+      claimStatus: 'pending',
+      createdBy: actor._id,
+    });
+    return { payment: toPaymentDto(payment.toObject()) };
+  } catch (error) {
+    if (error?.code === 11000) {
+      throw new ConflictError('This transaction ID has already been submitted.', 'CLAIM_DUPLICATE');
+    }
+    throw error;
+  }
 };

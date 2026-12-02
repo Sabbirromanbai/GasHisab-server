@@ -3,6 +3,7 @@ import { requirePlatformAdmin, withTenant } from '../auth/middleware.js';
 import { requireObjectId } from '../kernel/index.js';
 import {
   adminExtendSubscription,
+  createPaymentClaim,
   getSubscription,
   handleUddoktaPayWebhook,
   listSubscriptionPayments,
@@ -62,6 +63,25 @@ export const createSubscriptionRouter = (auth, { gateway, checkoutUrls } = {}) =
         months: body.months,
         gateway,
         checkoutUrls,
+      });
+      return res.status(201).json(result);
+    } catch (error) { return next(error); }
+  });
+
+  // Submit a manual wallet payment claim (dealer paid the owner's
+  // bKash/Nagad/Rocket number directly). Owner/admin write; the amount is
+  // priced server-side and nothing extends until a super-admin approves
+  // the claim under /api/admin/claims.
+  router.post('/claims', ...tenantWrite, async (req, res, next) => {
+    try {
+      const body = bodyOf(req);
+      const result = await createPaymentClaim({
+        businessId: req.auth.businessId,
+        actorId: req.auth.userId,
+        months: body.months,
+        method: body.method,
+        trxId: body.trxId,
+        senderNumber: body.senderNumber,
       });
       return res.status(201).json(result);
     } catch (error) { return next(error); }
