@@ -1,7 +1,7 @@
 import express from 'express';
 import { withTenant } from '../auth/middleware.js';
 import { requireObjectId } from '../kernel/index.js';
-import { createCustomer, deactivateCustomer, getCustomer, getCustomerDue, getCustomerPayments, getCustomerSales, listCustomers, reconcileCustomerDue, updateCustomer } from '../modules/customer.service.js';
+import { createCustomer, deactivateCustomer, getCustomer, getCustomerCustody, getCustomerDue, getCustomerPayments, getCustomerSales, listBottlesOut, listCustomers, reconcileCustomerDue, updateCustomer } from '../modules/customer.service.js';
 
 /**
  * Tenant-secure Customer Management Foundation API (/api/customers).
@@ -28,6 +28,12 @@ export const createCustomerRouter = (auth) => {
     } catch (error) { return next(error); }
   });
 
+  // Bottles-out list (cylinder custody) — registered before '/:id' so the
+  // literal path is never captured as a customer id.
+  router.get('/custody/bottles-out', ...tenant, async (req, res, next) => {
+    try { return res.json(await listBottlesOut({ businessId: req.auth.businessId })); } catch (error) { return next(error); }
+  });
+
   router.get('/:id', ...tenant, async (req, res, next) => {
     try { return res.json({ customer: await getCustomer(requireObjectId(req.params.id, 'customer id'), req.auth.businessId) }); } catch (error) { return next(error); }
   });
@@ -44,6 +50,10 @@ export const createCustomerRouter = (auth) => {
       const result = await getCustomerPayments({ businessId: req.auth.businessId, customerId: req.params.id, page: pageNum(req.query.page, 1), limit: pageNum(req.query.limit, 50) });
       return res.json(result);
     } catch (error) { return next(error); }
+  });
+
+  router.get('/:id/custody', ...tenant, async (req, res, next) => {
+    try { return res.json(await getCustomerCustody({ businessId: req.auth.businessId, customerId: req.params.id })); } catch (error) { return next(error); }
   });
 
   router.get('/:id/due', ...tenant, async (req, res, next) => {

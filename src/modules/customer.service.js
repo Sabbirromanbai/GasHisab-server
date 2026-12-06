@@ -190,6 +190,80 @@ export const getCustomerDue = async ({ businessId, customerId, session } = {}) =
 };
 
 /**
+ * Read-only per-customer cylinder custody ("বোতল বাইরে"): bottles that left
+ * the godown with a customer's sales and have not come back as returned
+ * empties. Derived purely from `Sale` lines — for every non-cancelled sale
+ * line, bottles out = quantity − returnedEmptyQty (absent returnedEmptyQty
+ * on historical rows counts as 0 returned). Grouped by the line's own
+ * brand + size, exactly as the sale recorded them. Never mutates anything.
+ */
+const custodyFromSales = (sales) => {
+  const byKey = new Map();
+  let totalOut = 0;
+  let oldest = null;
+  for (const sale of sales) {
+    if (sale.status === 'cancelled') continue;
+    let saleOut = 0;
+    for (const item of sale.items ?? []) {
+      const net = (item.quantity ?? 0) - (item.returnedEmptyQty ?? 0);
+      if (net <= 0) continue;
+      saleOut += net;
+      const key = `${item.brand}::${item.cylinderSizeKg}`;
+      const entry = byKey.get(key) ?? { brand: item.brand, cylinderSizeKg: item.cylinderSizeKg, count: 0 };
+      entry.count += net;
+      byKey.set(key, entry);
+    }
+    if (saleOut > 0) {
+      totalOut += saleOut;
+      const when = sale.saleDate ?? sale.createdAt;
+      if (when && (!oldest || when < oldest)) oldest = when;
+    }
+  }
+  return { totalOut, breakdown: [...byKey.values()].sort((a, b) => b.count - a.count), oldestOutDate: oldest };
+};
+
+/** One customer's cylinder custody: total bottles out + per brand/size breakdown. */
+export const getCustomerCustody = async ({ businessId, customerId, session } = {}) => {
+  const customer = await getCustomer(customerId, businessId, { session });
+  const tenantId = requireTenant(businessId);
+  const sales = await Sale.find({ businessId: tenantId, customerId: customer._id })
+    .select('items status saleDate createdAt').session(session ?? null).lean();
+  const { totalOut, breakdown, oldestOutDate } = custodyFromSales(sales);
+  return { customerId: customer._id, totalOut, breakdown, oldestOutDate };
+};
+
+/**
+ * Every customer who currently has bottles out, oldest-first (the customer
+ * whose bottles have been out longest comes first — the bottle equivalent
+ * of the oldest-first due list). Read-only; derived from `Sale` lines.
+ */
+export const listBottlesOut = async ({ businessId, session } = {}) => {
+  const tenantId = requireTenant(businessId);
+  const sales = await Sale.find({ businessId: tenantId, customerId: { $exists: true, $ne: null }, status: { $ne: 'cancelled' } })
+    .select('customerId items status saleDate createdAt').session(session ?? null).lean();
+  const byCustomer = new Map();
+  for (const sale of sales) {
+    const key = String(sale.customerId);
+    if (!byCustomer.has(key)) byCustomer.set(key, []);
+    byCustomer.get(key).push(sale);
+  }
+  const rows = [];
+  for (const [customerId, customerSales] of byCustomer) {
+    const { totalOut, breakdown, oldestOutDate } = custodyFromSales(customerSales);
+    if (totalOut <= 0) continue;
+    const customer = await Customer.findOne({ _id: customerId, businessId: tenantId })
+      .select('name phone mobile status').session(session ?? null).lean();
+    if (!customer) continue;
+    rows.push({
+      customerId, name: customer.name, phone: customer.mobile ?? customer.phone ?? null,
+      status: customer.status, totalOut, breakdown, oldestOutDate,
+    });
+  }
+  rows.sort((a, b) => new Date(a.oldestOutDate ?? 0) - new Date(b.oldestOutDate ?? 0));
+  return { customers: rows, totalBottlesOut: rows.reduce((sum, row) => sum + row.totalOut, 0) };
+};
+
+/**
  * Read-only customer due reconciliation. Recomputes each Sale's paid/due from
  * append-only `Payment` records + `Sale.total` and compares to cached
  * `Sale.paidAmount/dueAmount`, plus aggregate outstanding due. Does NOT trust
