@@ -11,6 +11,7 @@ import { createCustomerRouter } from './routes/customers.js';
 import { createSupplierRouter } from './routes/suppliers.js';
 import { createRefillBatchRouter, createRefillRateRouter, createRefillRouter } from './routes/refills.js';
 import { createReportRouter } from './routes/reports.js';
+import { createAutomationRouter } from './routes/automation.js';
 import { createExpenseCategoryRouter, createExpenseRouter } from './routes/expenses.js';
 import { createWarehouseRouter } from './routes/warehouses.js';
 import { createAdminSubscriptionRouter, createSubscriptionRouter } from './routes/subscriptions.js';
@@ -76,6 +77,8 @@ export const createApp = ({ auth, config }) => {
   app.use('/api/expense-categories', createExpenseCategoryRouter(auth));
   // Dashboard & Reports foundation (Phase 2 Step 9), read-only, tenant-scoped.
   app.use('/api/reports', createReportRouter(auth));
+  // Automation V1 (low stock / due reminders / daily report notifications), tenant-scoped.
+  app.use('/api/automation', createAutomationRouter(auth));
   app.use('/api/warehouses', createWarehouseRouter(auth));
   // Subscription & Billing (platform SaaS layer). The gateway client is
   // injectable through config (`config.uddoktapayClient`, used by tests);

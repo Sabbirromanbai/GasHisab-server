@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 import { createApp } from './app.js';
 import { createAuthConfig, createBetterAuth } from './config/auth.js';
 import { connectDB } from './config/db.js';
+import { runAllAutomations } from './modules/automation.service.js';
 
 const validateEnvironment = () => {
   const portValue = process.env.PORT?.trim();
@@ -40,6 +41,25 @@ const startServer = async () => {
     const server = app.listen(port, () => {
       console.log(`GasHisab server listening on port ${port}`);
     });
+
+    // Automation V1 scheduler — started ONLY here (never in app.js, so tests
+    // importing the app never trigger it). Every hour: low-stock + due rules
+    // for all active businesses; the daily report rule dedupes itself to
+    // once per business per day. Errors are logged as counts/names only and
+    // can never crash the server.
+    const runAutomationTick = async () => {
+      try {
+        const totals = await runAllAutomations();
+        if (totals.total > 0) {
+          console.log(`Automation: created ${totals.total} notification(s) across ${totals.businesses} business(es).`);
+        }
+      } catch (error) {
+        console.error(`Automation tick failed (${error?.name ?? 'Error'}).`);
+      }
+    };
+    const automationTimer = setInterval(runAutomationTick, 60 * 60 * 1000);
+    automationTimer.unref?.();
+    server.once('close', () => clearInterval(automationTimer));
 
     // Let in-flight refill transactions finish before a deploy or restart drops the process.
     let shuttingDown = false;
