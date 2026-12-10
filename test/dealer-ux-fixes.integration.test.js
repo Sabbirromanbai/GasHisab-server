@@ -11,7 +11,7 @@ import Stock from '../src/modules/stock.model.js';
 import StockMovement from '../src/modules/stock-movement.model.js';
 import Supplier from '../src/modules/supplier.model.js';
 import User from '../src/modules/user.model.js';
-import { checkLowStock } from '../src/modules/automation.service.js';
+import { checkLowStock, listNotifications } from '../src/modules/automation.service.js';
 import { createProduct } from '../src/modules/catalog.service.js';
 import { createCustomer, getCustomerDue, recordOpeningDuePayment } from '../src/modules/customer.service.js';
 import { listStockMovements } from '../src/modules/inventory.service.js';
@@ -66,6 +66,37 @@ test('low-stock alert names an accessory by its name, never "undefined"', async 
   assert.ok(!note.body.includes('undefined'));
   assert.equal(note.data.accessoryQty, 2);
   assert.equal(note.data.totalQty, 2);
+});
+
+test('stored broken alert ("undefinedkg") is repaired on list and on re-check', async () => {
+  // Simulate an alert saved before the label fix.
+  const broken = {
+    title: 'Low stock: undefinedkg',
+    body: 'undefinedkg এর stock কমে গেছে — মাত্র 2টি আছে (সীমা 10)। তাড়াতাড়ি stock আনুন।',
+  };
+  await Notification.updateOne(
+    { businessId: business._id, type: 'low_stock' },
+    { $set: { ...broken, 'data.productName': 'undefinedkg' } },
+  );
+
+  const { notifications } = await listNotifications({ businessId: business._id });
+  const listed = notifications.find((n) => n.type === 'low_stock');
+  assert.equal(listed.title, 'Low stock: রেগুলেটর');
+  assert.ok(!listed.body.includes('undefined'));
+  assert.equal(listed.data.productName, 'রেগুলেটর');
+  // Repair is persisted, not just cosmetic.
+  const stored = await Notification.findById(listed._id).lean();
+  assert.equal(stored.title, 'Low stock: রেগুলেটর');
+
+  // "Check now" inside the cooldown creates no duplicate, but refreshes
+  // a broken stored alert instead of keeping the bad text.
+  await Notification.updateOne({ _id: listed._id }, { $set: broken });
+  const created = await checkLowStock(business, { now });
+  assert.equal(created, 0);
+  const refreshed = await Notification.findById(listed._id).lean();
+  assert.equal(refreshed.title, 'Low stock: রেগুলেটর');
+  assert.ok(!refreshed.body.includes('undefined'));
+  assert.equal(await Notification.countDocuments({ businessId: business._id, type: 'low_stock' }), 1);
 });
 
 test('sales report carries customerName and splits cylinder/accessory qty', async () => {
