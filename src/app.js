@@ -14,6 +14,7 @@ import { createReportRouter } from './routes/reports.js';
 import { createAutomationRouter } from './routes/automation.js';
 import { createExpenseCategoryRouter, createExpenseRouter } from './routes/expenses.js';
 import { createWarehouseRouter } from './routes/warehouses.js';
+import { createDeliveryTripRouter } from './routes/delivery-trips.js';
 import { createAdminSubscriptionRouter, createSubscriptionRouter } from './routes/subscriptions.js';
 import { createAdminRouter } from './routes/admin.js';
 import { createUddoktaPayClient } from './modules/uddoktapay.client.js';
@@ -80,6 +81,8 @@ export const createApp = ({ auth, config }) => {
   // Automation V1 (low stock / due reminders / daily report notifications), tenant-scoped.
   app.use('/api/automation', createAutomationRouter(auth));
   app.use('/api/warehouses', createWarehouseRouter(auth));
+  // Van Load / Delivery Trip (ভ্যান হিসাব): load -> sell -> return hisab.
+  app.use('/api/delivery-trips', createDeliveryTripRouter(auth));
   // Subscription & Billing (platform SaaS layer). The gateway client is
   // injectable through config (`config.uddoktapayClient`, used by tests);
   // otherwise it is built from the optional UDDOKTAPAY_* env pair — absent
