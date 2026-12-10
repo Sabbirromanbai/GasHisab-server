@@ -407,3 +407,31 @@ test('tenant isolation: another business sees no notifications and cannot mark o
   const anon = await request('/api/automation/notifications');
   assert.equal(anon.status, 401);
 });
+
+test('PATCH read-all clears badge; new alert after that is unread again', async () => {
+  const before = await (await request('/api/automation/notifications', { cookie: tenantC.cookie, headers: tenantC.headers })).json();
+  assert.ok(before.unreadCount > 0);
+  const res = await request('/api/automation/notifications/read-all', {
+    method: 'PATCH', cookie: tenantC.cookie, headers: tenantC.headers, body: JSON.stringify({}),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.markedRead, before.unreadCount);
+  assert.equal(body.unreadCount, 0);
+  const after = await (await request('/api/automation/notifications', { cookie: tenantC.cookie, headers: tenantC.headers })).json();
+  assert.equal(after.unreadCount, 0);
+  assert.ok(after.notifications.every((n) => n.isRead && n.readAt));
+  // Idempotent: second call marks nothing.
+  const again = await (await request('/api/automation/notifications/read-all', {
+    method: 'PATCH', cookie: tenantC.cookie, headers: tenantC.headers, body: JSON.stringify({}),
+  })).json();
+  assert.equal(again.markedRead, 0);
+  // A genuinely new notification appears unread (badge back).
+  const Notification = (await import('../src/modules/notification.model.js')).default;
+  await Notification.create({
+    businessId: tenantC.business._id, type: 'low_stock', level: 'warning',
+    title: 'Low stock: test', body: 'test', dedupeKey: 'low_stock:read-all-test',
+  });
+  const fresh = await (await request('/api/automation/notifications', { cookie: tenantC.cookie, headers: tenantC.headers })).json();
+  assert.equal(fresh.unreadCount, 1);
+});
