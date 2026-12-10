@@ -1,7 +1,7 @@
 import express from 'express';
 import { withTenant } from '../auth/middleware.js';
 import { NotFoundError } from '../errors.js';
-import { listNotifications, markNotificationRead, runAutomationsForBusiness } from '../modules/automation.service.js';
+import { listNotifications, markAllNotificationsRead, markNotificationRead, runAutomationsForBusiness } from '../modules/automation.service.js';
 
 /**
  * Tenant-secure Automation Center API (/api/automation).
@@ -25,6 +25,13 @@ export const createAutomationRouter = (auth) => {
         limit: pageNum(req.query.limit, 50),
       });
       return res.json(result);
+    } catch (error) { return next(error); }
+  });
+
+  // Opening the bell / alerts page = checked: clear the badge.
+  router.patch('/notifications/read-all', ...tenant, async (req, res, next) => {
+    try {
+      return res.json(await markAllNotificationsRead({ businessId: req.auth.businessId }));
     } catch (error) { return next(error); }
   });
 
