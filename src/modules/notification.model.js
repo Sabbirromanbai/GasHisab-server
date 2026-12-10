@@ -33,6 +33,7 @@ const notificationSchema = new mongoose.Schema(
     // or the daily report summary. Plain object; never trusted from requests.
     data: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
     isRead: { type: Boolean, default: false, required: true },
+    readAt: { type: Date, default: null },
     // e.g. "low_stock:<productId>", "due_reminder:<customerId>",
     // "daily_report:2026-12-06", "monthly_report:2026-11".
     // Used for cooldown / once-per-day / once-per-month checks.

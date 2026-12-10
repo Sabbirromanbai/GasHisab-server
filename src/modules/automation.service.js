@@ -485,8 +485,19 @@ export const markNotificationRead = async ({ businessId, notificationId } = {}) 
   // Tenant-scoped update: another business's notification is simply not found.
   const updated = await Notification.findOneAndUpdate(
     { _id: id, businessId: tenantId },
-    { $set: { isRead: true } },
+    { $set: { isRead: true, readAt: new Date() } },
     { returnDocument: 'after' },
   ).lean();
   return updated;
+};
+
+/** Mark every unread notification of this business read (bell opened /
+ * alerts page checked). Returns how many were cleared. Tenant-scoped. */
+export const markAllNotificationsRead = async ({ businessId } = {}) => {
+  const tenantId = requireTenant(businessId);
+  const result = await Notification.updateMany(
+    { businessId: tenantId, isRead: false },
+    { $set: { isRead: true, readAt: new Date() } },
+  );
+  return { markedRead: result.modifiedCount ?? 0, unreadCount: 0 };
 };
