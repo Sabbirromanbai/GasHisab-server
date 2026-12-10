@@ -37,6 +37,8 @@ const stockMovementSchema = new mongoose.Schema(
         'refill_receipt',
         'supplier_return',
         'replacement',
+        'van_load',
+        'van_return',
       ],
       required: true,
     },
