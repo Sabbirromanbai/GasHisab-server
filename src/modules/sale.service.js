@@ -34,7 +34,7 @@ import Stock from './stock.model.js';
 import StockMovement from './stock-movement.model.js';
 import User from './user.model.js';
 import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
-import { generateRequestHash, inTransaction, normalizeIdempotencyKey, requireObjectId, runIdempotently } from '../kernel/index.js';
+import { formatDocumentNumber, generateRequestHash, inTransaction, nextSequence, normalizeIdempotencyKey, requireObjectId, runIdempotently } from '../kernel/index.js';
 
 const isPoisha = (value) => Number.isSafeInteger(value) && value >= 0;
 const isPositiveInt = (value) => Number.isSafeInteger(value) && value >= 1;
@@ -62,9 +62,11 @@ const requireActiveBusiness = async (businessId, session) => {
 };
 const requireOwnedProduct = async (businessId, productId, session) => {
   const id = requireObjectId(productId, 'product id');
-  const product = await Product.findOne({ _id: id, businessId }).select('_id kind status brand cylinderSizeKg businessId').session(session).lean();
+  const product = await Product.findOne({ _id: id, businessId }).select('_id kind status brand cylinderSizeKg nameEn nameBn businessId').session(session).lean();
   if (!product) throw new NotFoundError('Product not found.', 'PRODUCT_NOT_FOUND'); // cross-business => not-found
-  if (product.kind !== 'lpg_cylinder') throw new ValidationError('Only new LPG cylinder packages can be sold in this step.', 'INVALID_PRODUCT_KIND');
+  if (product.kind !== 'lpg_cylinder' && product.kind !== 'accessory') {
+    throw new ValidationError('Only LPG cylinders and accessories can be sold.', 'INVALID_PRODUCT_KIND');
+  }
   if (product.status !== 'active') throw new ValidationError('Product is not active.', 'PRODUCT_INACTIVE');
   return product;
 };
@@ -130,9 +132,15 @@ export const createSale = async ({
   const tenantId = requireTenant(businessId);
   const actor = requireObjectId(actorId, 'actor id');
   const key = normalizeIdempotencyKey(idempotencyKey);
-  if (typeof invoiceNumber !== 'string' || invoiceNumber.trim() === '') throw new ValidationError('A manual invoice number is required.', 'INVALID_INVOICE_NUMBER');
-  const invoice = invoiceNumber.trim();
-  if (invoice.length > 64) throw new ValidationError('invoiceNumber must be at most 64 characters.', 'STRING_TOO_LONG');
+  // Invoice number is OPTIONAL: omitted (undefined/null) means the server
+  // auto-generates one inside the transaction (INV-000001…). An explicitly
+  // empty string is still a client error, exactly as before.
+  let invoice = null;
+  if (invoiceNumber !== undefined && invoiceNumber !== null) {
+    if (typeof invoiceNumber !== 'string' || invoiceNumber.trim() === '') throw new ValidationError('A manual invoice number is required.', 'INVALID_INVOICE_NUMBER');
+    invoice = invoiceNumber.trim();
+    if (invoice.length > 64) throw new ValidationError('invoiceNumber must be at most 64 characters.', 'STRING_TOO_LONG');
+  }
   const rawItems = validateItems(items);
 
   // `requestHash` FULL canonical payload; `note`/`reference` included.
@@ -166,6 +174,22 @@ export const createSale = async ({
         const product = await requireOwnedProduct(tenantId, raw.productIdRaw, session);
         const lineTotal = raw.quantity * raw.unitPrice;
         subtotal += lineTotal;
+        if (product.kind === 'accessory') {
+          // Ordinary product: no empty-cylinder exchange, no refill source.
+          if (raw.returnedEmptyQty > 0) {
+            throw new ValidationError('Accessories have no empty-cylinder return.', 'INVALID_RETURNED_EMPTY_QTY');
+          }
+          if (raw.source === 'refill') {
+            throw new ValidationError('Accessories cannot be sold from refill stock.', 'INVALID_SALE_SOURCE');
+          }
+          items.push({
+            productId: product._id, kind: 'accessory',
+            name: product.nameBn || product.nameEn || 'Accessory',
+            quantity: raw.quantity, unitPrice: raw.unitPrice, lineTotal,
+            source: 'new',
+          });
+          continue;
+        }
         items.push({
           productId: product._id, kind: 'lpg_cylinder', brand: product.brand, cylinderSizeKg: product.cylinderSizeKg,
           quantity: raw.quantity, unitPrice: raw.unitPrice, lineTotal,
@@ -178,8 +202,9 @@ export const createSale = async ({
       if (!Number.isSafeInteger(subtotal)) throw new ValidationError('Sale total exceeds safe integer poisha.', 'AMOUNT_TOO_LARGE');
       const total = subtotal; // no discount in this step
 
+      const finalInvoice = invoice ?? formatDocumentNumber('INV', await nextSequence(tenantId, 'sale-invoice', session));
       const [sale] = await Sale.create([{
-        businessId: tenantId, customerId: customer, invoiceNumber: invoice, saleDate: saleDate ? new Date(saleDate) : undefined,
+        businessId: tenantId, customerId: customer, invoiceNumber: finalInvoice, saleDate: saleDate ? new Date(saleDate) : undefined,
         // A zero-total sale (e.g. a free replacement cylinder) owes
         // nothing: it is born `paid` with due 0, never `unpaid`.
         items, subtotal, discount: 0, total, paidAmount: 0, dueAmount: total, status: total === 0 ? 'paid' : 'unpaid',
@@ -191,6 +216,23 @@ export const createSale = async ({
       const movementGroupId = new mongoose.Types.ObjectId();
       const movements = [];
       for (const item of sale.items) {
+        if (item.kind === 'accessory') {
+          const accessoryUpdate = await Stock.updateOne(
+            { businessId: tenantId, productId: item.productId, warehouseId: null, accessoryQty: { $gte: item.quantity } },
+            { $inc: { accessoryQty: -item.quantity, version: 1 } },
+            { session, runValidators: true },
+          );
+          if (accessoryUpdate.matchedCount !== 1) {
+            throw new ConflictError('Insufficient accessory stock; sale would create negative stock.', 'INSUFFICIENT_ACCESSORY_STOCK');
+          }
+          movements.push({
+            businessId: tenantId, productId: item.productId, warehouseId: null,
+            movementType: 'sale', quantity: item.quantity, stockBucket: 'accessory', direction: 'out',
+            sourceType: 'sale', sourceId: sale._id, sourceLineId: item._id, movementGroupId,
+            reference: optionalString(reference, 'reference', 120), note: 'Accessory sale.', createdBy: actor, idempotencyKey: `${key}#sale:${item._id}`,
+          });
+          continue;
+        }
         // Historical/absent source reads as 'new' (the default bucket).
         const bucket = SOURCE_BUCKETS[item.source ?? 'new'] ?? SOURCE_BUCKETS.new;
         const stockUpdate = await Stock.updateOne(

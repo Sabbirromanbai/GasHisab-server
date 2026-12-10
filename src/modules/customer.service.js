@@ -40,6 +40,44 @@ const optionalString = (value, field, max) => {
   if (t.length > max) throw new ValidationError(`${field} must be at most ${max} characters.`, 'STRING_TOO_LONG');
   return t === '' ? undefined : t;
 };
+/**
+ * Validate an optional customer GPS location. `undefined` = leave as-is
+ * (update) / none (create); `null` = clear it. Accepts captured
+ * coordinates, a pasted Maps link, or both; anything else is rejected
+ * so a junk value can never become the dealer's delivery pin.
+ */
+const validateLocation = (location) => {
+  if (location === undefined) return undefined;
+  if (location === null) return null;
+  if (typeof location !== 'object' || Array.isArray(location)) {
+    throw new ValidationError('location must be an object with lat/lng and/or mapsUrl.', 'INVALID_LOCATION');
+  }
+  const out = {};
+  const hasLat = location.lat !== undefined && location.lat !== null;
+  const hasLng = location.lng !== undefined && location.lng !== null;
+  if (hasLat !== hasLng) throw new ValidationError('location needs both lat and lng.', 'INVALID_LOCATION');
+  if (hasLat) {
+    if (!Number.isFinite(location.lat) || location.lat < -90 || location.lat > 90) {
+      throw new ValidationError('location.lat must be between -90 and 90.', 'INVALID_LOCATION');
+    }
+    if (!Number.isFinite(location.lng) || location.lng < -180 || location.lng > 180) {
+      throw new ValidationError('location.lng must be between -180 and 180.', 'INVALID_LOCATION');
+    }
+    out.lat = location.lat;
+    out.lng = location.lng;
+  }
+  if (location.mapsUrl !== undefined && location.mapsUrl !== null && location.mapsUrl !== '') {
+    const url = optionalString(location.mapsUrl, 'location.mapsUrl', 500);
+    let parsed;
+    try { parsed = new URL(url); } catch { throw new ValidationError('location.mapsUrl must be a valid link.', 'INVALID_LOCATION'); }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new ValidationError('location.mapsUrl must be an http(s) link.', 'INVALID_LOCATION');
+    }
+    out.mapsUrl = url;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+};
+
 const requireName = (name) => {
   if (typeof name !== 'string' || name.trim() === '') throw new ValidationError('name is required.', 'INVALID_NAME');
   if (name.trim().length > 120) throw new ValidationError('name must be at most 120 characters.', 'STRING_TOO_LONG');
@@ -71,7 +109,7 @@ const assertNoDuplicateMobile = async (businessId, mobile, { excludeId } = {}) =
 
 // ---------- CRUD ----------
 
-export const createCustomer = async ({ businessId, actorId, name, mobile, phone, address, notes, status = 'active' } = {}) => {
+export const createCustomer = async ({ businessId, actorId, name, mobile, phone, address, notes, location, status = 'active' } = {}) => {
   const tenantId = requireTenant(businessId);
   await requireActiveBusiness(tenantId);
   await requireActor(actorId, tenantId);
@@ -84,7 +122,8 @@ export const createCustomer = async ({ businessId, actorId, name, mobile, phone,
   const [customer] = await Customer.create([{
     businessId: tenantId, name: cleanName,
     mobile: mobileValue ?? undefined, phone: phoneValue ?? mobileValue ?? undefined,
-    address: optionalString(address, 'address', 500), notes: optionalString(notes, 'notes', MAX), status,
+    address: optionalString(address, 'address', 500), notes: optionalString(notes, 'notes', MAX),
+    location: validateLocation(location) ?? undefined, status,
   }]);
   return customer;
 };
@@ -113,7 +152,7 @@ export const getCustomer = async (customerId, businessId, { session } = {}) => {
   return customer;
 };
 
-export const updateCustomer = async ({ businessId, actorId, customerId, name, mobile, phone, address, notes, status } = {}) => {
+export const updateCustomer = async ({ businessId, actorId, customerId, name, mobile, phone, address, notes, location, status } = {}) => {
   const tenantId = requireTenant(businessId);
   await requireActiveBusiness(tenantId);
   await requireActor(actorId, tenantId);
@@ -130,6 +169,7 @@ export const updateCustomer = async ({ businessId, actorId, customerId, name, mo
   if (phone !== undefined) existing.phone = normalizeMobile(phone) ?? undefined;
   if (address !== undefined) existing.address = optionalString(address, 'address', 500);
   if (notes !== undefined) existing.notes = optionalString(notes, 'notes', MAX);
+  if (location !== undefined) existing.location = validateLocation(location) ?? undefined;
   if (status !== undefined) { if (status !== 'active' && status !== 'inactive') throw new ValidationError('status must be active or inactive.', 'INVALID_STATUS'); existing.status = status; }
   await existing.save();
   return existing;
@@ -205,6 +245,7 @@ const custodyFromSales = (sales) => {
     if (sale.status === 'cancelled') continue;
     let saleOut = 0;
     for (const item of sale.items ?? []) {
+      if (item.kind === 'accessory') continue; // accessories never come back as empties
       const net = (item.quantity ?? 0) - (item.returnedEmptyQty ?? 0);
       if (net <= 0) continue;
       saleOut += net;

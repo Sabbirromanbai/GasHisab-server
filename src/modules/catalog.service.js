@@ -205,24 +205,46 @@ export const createProduct = async ({
   brandId, cylinderSizeId, sku, nameEn, nameBn, status = 'active',
 } = {}) => {
   const tenantId = requireObjectId(businessId, 'business id');
+  if (!['lpg_cylinder', 'accessory', 'service'].includes(kind)) {
+    throw new ValidationError('kind must be lpg_cylinder, accessory or service.', 'INVALID_PRODUCT_KIND');
+  }
+  const cleanNameEn = typeof nameEn === 'string' && nameEn.trim() ? nameEn.trim() : undefined;
+  const cleanNameBn = typeof nameBn === 'string' && nameBn.trim() ? nameBn.trim() : undefined;
+  if (kind === 'accessory' && !cleanNameEn && !cleanNameBn) {
+    throw new ValidationError('An accessory needs a name.', 'INVALID_NAME');
+  }
 
   return inTransaction(async (session) => {
     await assertProductCatalogReferences({ brandId, cylinderSizeId, businessId: tenantId, kind, session });
     // Block duplicate LPG products across legacy-only and v2 references (non-mutating; DB indexes still apply).
     await assertNoDuplicateLpgProduct({ businessId: tenantId, kind, brand, brandId, cylinderSizeKg, cylinderSizeId, session });
 
+    // One accessory per name inside a business (case-insensitive on either
+    // language name) so the dealer's list never shows the same regulator
+    // twice with two prices.
+    if (kind === 'accessory') {
+      const names = [cleanNameEn, cleanNameBn].filter(Boolean)
+        .map((n) => new RegExp(`^${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'));
+      const clash = await Product.findOne({
+        businessId: tenantId, kind: 'accessory',
+        $or: [{ nameEn: { $in: names } }, { nameBn: { $in: names } }],
+      }).session(session).lean();
+      if (clash) throw new ConflictError('An accessory with this name already exists.', 'DUPLICATE_PRODUCT');
+    }
+
     const [product] = await Product.create([{
       businessId: tenantId,
       kind,
-      brand,                 // legacy preserved (required by schema)
-      cylinderSizeKg,        // legacy preserved (required by schema)
+      // Legacy pair: required for cylinders; accessories carry neither.
+      brand: kind === 'lpg_cylinder' ? brand : undefined,
+      cylinderSizeKg: kind === 'lpg_cylinder' ? cylinderSizeKg : undefined,
       purchasePrice,
       sellingPrice,
-      brandId,
-      cylinderSizeId,
+      brandId: kind === 'lpg_cylinder' ? brandId : undefined,
+      cylinderSizeId: kind === 'lpg_cylinder' ? cylinderSizeId : undefined,
       sku: sku?.trim() || undefined,
-      nameEn: nameEn?.trim() || undefined,
-      nameBn: nameBn?.trim() || undefined,
+      nameEn: cleanNameEn,
+      nameBn: cleanNameBn,
       status,
     }], { session, ordered: true });
     return product;

@@ -51,7 +51,7 @@ const stockMovementSchema = new mongoose.Schema(
     },
     stockBucket: {
       type: String,
-      enum: ['full', 'empty', 'rejected', 'damaged', 'new'], // 'new' = separate new-cylinder inventory
+      enum: ['full', 'empty', 'rejected', 'damaged', 'new', 'accessory'], // 'new' = new-cylinder inventory; 'accessory' = ordinary accessory stock
     },
     direction: { type: String, enum: ['in', 'out'] },
     // Source references (optional; additive). Never trusted from request input;

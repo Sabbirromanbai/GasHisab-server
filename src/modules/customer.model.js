@@ -13,6 +13,19 @@ const customerSchema = new mongoose.Schema(
     phone: { type: String, trim: true, maxlength: 32 }, // preserved; not required (name is the only required field)
     mobile: { type: String, trim: true, maxlength: 32 },
     address: { type: String, trim: true, maxlength: 500 },
+    // Optional GPS location for delivery: captured coordinates and/or a
+    // pasted Google Maps link. Additive; absent on historical rows.
+    location: {
+      type: new mongoose.Schema(
+        {
+          lat: { type: Number, min: -90, max: 90, validate: { validator: Number.isFinite, message: 'Latitude must be a finite number.' } },
+          lng: { type: Number, min: -180, max: 180, validate: { validator: Number.isFinite, message: 'Longitude must be a finite number.' } },
+          mapsUrl: { type: String, trim: true, maxlength: 500 },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
     notes: { type: String, trim: true, maxlength: 1000 },
     status: {
       type: String,

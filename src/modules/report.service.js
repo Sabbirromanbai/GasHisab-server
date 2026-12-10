@@ -186,7 +186,7 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
       // New-cylinder sales today (Sale rows only; refill is NOT a sale).
       sales: {
         count: todaySales.length,
-        quantity: sumPoisha(todaySales.flatMap((s) => s.items.map((i) => i.quantity))),
+        quantity: sumPoisha(todaySales.flatMap((s) => s.items.filter((i) => i.kind !== 'accessory').map((i) => i.quantity))),
         totalPoisha: sumPoisha(todaySales.map((s) => s.total)),
         paidPoisha: sumPoisha(todaySales.map((s) => s.paidAmount)),
         duePoisha: sumPoisha(todaySales.map((s) => s.dueAmount)),
@@ -372,5 +372,6 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
     damagedQty: sumPoisha(rows.map((r) => r.damagedQty ?? 0)),
     rejectedQty: sumPoisha(rows.map((r) => r.rejectedQty ?? 0)),
     newQty: sumPoisha(rows.map((r) => r.newQty ?? 0)),
+    accessoryQty: sumPoisha(rows.map((r) => r.accessoryQty ?? 0)),
   } };
 };

@@ -34,8 +34,11 @@ import Warehouse from './warehouse.model.js';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../errors.js';
 import { inTransaction, requireObjectId, normalizeIdempotencyKey } from '../kernel/index.js';
 
-export const BUCKETS = Object.freeze(['full', 'empty', 'damaged', 'rejected']);
-const BUCKET_FIELD = Object.freeze({ full: 'fullQty', empty: 'emptyQty', damaged: 'damagedQty', rejected: 'rejectedQty' });
+export const BUCKETS = Object.freeze(['full', 'empty', 'damaged', 'rejected', 'accessory']);
+const BUCKET_FIELD = Object.freeze({ full: 'fullQty', empty: 'emptyQty', damaged: 'damagedQty', rejected: 'rejectedQty', accessory: 'accessoryQty' });
+// The four cylinder buckets; opening stock must state these explicitly.
+// `accessory` opening quantity is optional (accessories are ordinary stock).
+const CYLINDER_BUCKETS = Object.freeze(['full', 'empty', 'damaged', 'rejected']);
 const ADJUSTMENT_TYPE = 'adjustment';
 const isInteger = (value) => Number.isSafeInteger(value);
 
@@ -118,13 +121,18 @@ const validateQuantities = (quantities) => {
     throw new ValidationError('Opening stock quantities are required for all four buckets.', 'INVALID_QUANTITIES');
   }
   const out = {};
-  for (const bucket of BUCKETS) {
+  for (const bucket of CYLINDER_BUCKETS) {
     const value = quantities[bucket];
     if (value === undefined || value === null || !isInteger(value) || value < 0) {
       throw new ValidationError(`Opening stock '${bucket}' must be an explicit non-negative whole number.`, 'INVALID_QUANTITIES');
     }
     out[bucket] = value;
   }
+  const accessory = quantities.accessory;
+  if (accessory !== undefined && accessory !== null && (!isInteger(accessory) || accessory < 0)) {
+    throw new ValidationError("Opening stock 'accessory' must be a non-negative whole number.", 'INVALID_QUANTITIES');
+  }
+  out.accessory = accessory ?? 0;
   return out;
 };
 
@@ -134,7 +142,7 @@ export const getStock = async ({ businessId, productId, warehouseId = null, sess
   const product = await requireOwnedProduct(tenantId, productId, session ?? null);
   const wh = await resolveWarehouse(tenantId, warehouseId, session ?? null);
   const stock = await Stock.findOne(stockFilter(tenantId, product, wh)).session(session ?? null).lean();
-  return stock ?? { businessId: tenantId, productId: product, warehouseId: wh, fullQty: 0, emptyQty: 0, damagedQty: 0, rejectedQty: 0, version: 0 };
+  return stock ?? { businessId: tenantId, productId: product, warehouseId: wh, fullQty: 0, emptyQty: 0, damagedQty: 0, rejectedQty: 0, accessoryQty: 0, version: 0 };
 };
 
 /**
@@ -190,7 +198,7 @@ export const recordOpeningStock = async ({
     }
 
     const current = await Stock.findOne(filter).session(session);
-    const currentTotal = current ? current.fullQty + current.emptyQty + current.damagedQty + current.rejectedQty : 0;
+    const currentTotal = current ? current.fullQty + current.emptyQty + current.damagedQty + current.rejectedQty + (current.accessoryQty ?? 0) : 0;
     if (currentTotal > 0) {
       throw new ConflictError('Opening stock can only be recorded for a product/warehouse with no existing balance.', 'OPENING_STOCK_NOT_EMPTY');
     }
@@ -200,6 +208,7 @@ export const recordOpeningStock = async ({
       emptyQty: quantitiesValidated.empty,
       damagedQty: quantitiesValidated.damaged,
       rejectedQty: quantitiesValidated.rejected,
+      accessoryQty: quantitiesValidated.accessory,
     };
 
     let stock;
@@ -276,7 +285,7 @@ export const applyManualAdjustment = async ({
     }
 
     // Ensure a balance row exists WITHOUT assuming quantities (explicit zero row; not opening stock).
-    await Stock.updateOne(filter, { $setOnInsert: { fullQty: 0, emptyQty: 0, damagedQty: 0, rejectedQty: 0, version: 0 } }, { upsert: true, session, setDefaultsOnInsert: false });
+    await Stock.updateOne(filter, { $setOnInsert: { fullQty: 0, emptyQty: 0, damagedQty: 0, rejectedQty: 0, accessoryQty: 0, version: 0 } }, { upsert: true, session, setDefaultsOnInsert: false });
 
     const deltaFilter = { ...filter };
     if (expectedVersion !== undefined) deltaFilter.version = requireInteger(expectedVersion, 'expected version'); // optimistic concurrency
@@ -333,8 +342,9 @@ export const reconcileStock = async ({ businessId, productId, warehouseId = null
     empty: stock?.emptyQty ?? 0,
     damaged: stock?.damagedQty ?? 0,
     rejected: stock?.rejectedQty ?? 0,
+    accessory: stock?.accessoryQty ?? 0,
   };
-  const recomputed = { full: 0, empty: 0, damaged: 0, rejected: 0 };
+  const recomputed = { full: 0, empty: 0, damaged: 0, rejected: 0, accessory: 0 };
   let unreconciled = 0;
 
   for (const movement of movements) {

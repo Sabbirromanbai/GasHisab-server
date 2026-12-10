@@ -16,10 +16,16 @@ const productSchema = new mongoose.Schema(
     nameEn: { type: String, trim: true, maxlength: 160 }, // optional override; else catalog name
     nameBn: { type: String, trim: true, maxlength: 160 },
     // ---- Legacy fields preserved (not removed; not renamed) ----
-    brand: { type: String, required: true, trim: true, lowercase: true, maxlength: 80 },
+    // Required for LPG cylinders only: an accessory (regulator, pipe,
+    // stove…) has no brand/size identity — its name is its identity.
+    brand: {
+      type: String,
+      required: function requiredForCylinder() { return this.kind === 'lpg_cylinder'; },
+      trim: true, lowercase: true, maxlength: 80,
+    },
     cylinderSizeKg: {
       type: Number,
-      required: true,
+      required: function requiredForCylinder() { return this.kind === 'lpg_cylinder'; },
       min: 0.01,
       max: 1000,
       validate: { validator: Number.isFinite, message: 'Cylinder size must be a finite number.' },
@@ -43,8 +49,16 @@ const productSchema = new mongoose.Schema(
 );
 
 // ---- Uniqueness ----
-// Legacy (preserved): case-normalized brand + size identify one product within a business.
-productSchema.index({ businessId: 1, brand: 1, cylinderSizeKg: 1 }, { unique: true });
+// Legacy (preserved): case-normalized brand + size identify one LPG product
+// within a business. Partial: accessories carry no brand/size identity, so
+// they must never collide with each other (or with cylinders) on this index.
+// NOTE: databases created before this change still hold the old non-partial
+// index of the same key pattern — it must be dropped once so Mongoose can
+// create this partial replacement (demo data only; no migration of rows).
+productSchema.index(
+  { businessId: 1, brand: 1, cylinderSizeKg: 1 },
+  { unique: true, partialFilterExpression: { kind: 'lpg_cylinder', brand: { $type: 'string' } } },
+);
 // Catalog v2: one LPG cylinder per business + brand + size. Partial; only when brandId+cylinderSizeId present.
 productSchema.index(
   { businessId: 1, brandId: 1, cylinderSizeId: 1, kind: 1 },

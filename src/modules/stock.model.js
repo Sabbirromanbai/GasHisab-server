@@ -34,6 +34,9 @@ const stockSchema = new mongoose.Schema(
     // NEW CYLINDER inventory (new filled cylinders bought via Purchase). Separate from full/empty/damaged/rejected.
     // Additive; min0; NOT required + NOT assumed so existing rows + refill upserts aren't broken; treated as 0 when absent.
     newQty: { type: Number, default: 0, min: 0, validate: { validator: Number.isSafeInteger, message: 'newQty must be a non-negative whole number.' } },
+    // ACCESSORY on-hand quantity (regulator, pipe, stove…). Ordinary
+    // products: no empty/full split, no exchange returns. Additive.
+    accessoryQty: { type: Number, default: 0, min: 0, validate: { validator: Number.isSafeInteger, message: 'accessoryQty must be a non-negative whole number.' } },
     // Optimistic-concurrency version. Optional/additive; existing stock rows
     // without it are unaffected. Atomic $inc/$gte updates remain primary; a
     // caller may read-modify-write with a version filter when needed.
