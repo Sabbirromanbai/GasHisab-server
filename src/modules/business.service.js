@@ -154,7 +154,8 @@ const MEMBER_STATUSES = new Set(['active', 'suspended']);
 
 // Re-check the actor inside the transaction; middleware checks happen before
 // untrusted work and must not be the only authorization layer.
-const assertActiveOwner = async (session, businessId, actorId) => {
+// Exported for staff.service, which manages staff accounts owner-only too.
+export const assertActiveOwner = async (session, businessId, actorId) => {
   const owner = await BusinessMember.findOne({
     businessId,
     userId: actorId,

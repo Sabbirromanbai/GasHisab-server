@@ -30,6 +30,9 @@ const userSchema = new mongoose.Schema(
     // These fields are written by Better Auth into this same users collection.
     emailVerified: { type: Boolean, default: false },
     image: { type: String, default: null },
+    // Optional contact phone. Set by the dealer when creating a staff
+    // (salesman) account; Better Auth does not manage this field.
+    phone: { type: String, trim: true, maxlength: 20 },
   },
   { timestamps: true },
 );

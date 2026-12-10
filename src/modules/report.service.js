@@ -46,6 +46,7 @@ import Product from './product.model.js';
 import Supplier from './supplier.model.js';
 import { productLabel } from './product-label.js';
 import { openingDueByCustomer } from './opening-due.js';
+import { withSoldByName } from './actor-names.js';
 import Payment from './payment.model.js';
 import Purchase from './purchase.model.js';
 import RefillBatch from './refill-batch.model.js';
@@ -341,7 +342,8 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
     // Rows carry only customerId; dealers read names, so resolve them here
     // (walk-in sales without a customer keep customerName: null).
     const customers = await nameById(Customer, tenantId, rows.map((r) => r.customerId), session);
-    const items = rows.map((r) => {
+    const namedRows = await withSoldByName(rows, session);
+    const items = namedRows.map((r) => {
       const customer = r.customerId ? customers.get(String(r.customerId)) : null;
       return {
         ...r,

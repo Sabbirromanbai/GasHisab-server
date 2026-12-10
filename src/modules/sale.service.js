@@ -34,6 +34,7 @@ import Stock from './stock.model.js';
 import StockMovement from './stock-movement.model.js';
 import User from './user.model.js';
 import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
+import { withReceivedByName, withSoldByName } from './actor-names.js';
 import { formatDocumentNumber, generateRequestHash, inTransaction, nextSequence, normalizeIdempotencyKey, requireObjectId, runIdempotently } from '../kernel/index.js';
 
 const isPoisha = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -334,7 +335,8 @@ export const getSale = async (saleId, businessId, { session } = {}) => {
   const tenantId = requireTenant(businessId);
   const sale = await Sale.findOne({ _id: saleId, businessId: tenantId }).session(session ?? null).lean();
   if (!sale) throw new NotFoundError('Sale not found.', 'SALE_NOT_FOUND');
-  return sale;
+  const [withName] = await withSoldByName([sale], session);
+  return withName;
 };
 
 export const listSales = async ({ businessId, customerId, status, session } = {}) => {
@@ -342,12 +344,14 @@ export const listSales = async ({ businessId, customerId, status, session } = {}
   const filter = { businessId: tenantId };
   if (customerId) filter.customerId = requireObjectId(customerId, 'customer id');
   if (status) filter.status = status;
-  return Sale.find(filter).sort({ saleDate: -1 }).session(session ?? null).lean();
+  const sales = await Sale.find(filter).sort({ saleDate: -1 }).session(session ?? null).lean();
+  return withSoldByName(sales, session);
 };
 
 export const getSalePayments = async (saleId, businessId, { session } = {}) => {
   const sale = await getSale(saleId, businessId, { session });
-  return Payment.find({ businessId, saleId: sale._id }).sort({ createdAt: 1 }).session(session ?? null).lean();
+  const payments = await Payment.find({ businessId, saleId: sale._id }).sort({ createdAt: 1 }).session(session ?? null).lean();
+  return withReceivedByName(payments, session);
 };
 
 export const getSaleDue = async (saleId, businessId, { session } = {}) => {

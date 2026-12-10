@@ -18,6 +18,7 @@ import User from './user.model.js';
 import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
 import { inTransaction, normalizeIdempotencyKey } from '../kernel/index.js';
 import { openingDueByCustomer } from './opening-due.js';
+import { withReceivedByName, withSoldByName } from './actor-names.js';
 import { requireObjectId } from '../kernel/index.js';
 
 const MAX = 1000;
@@ -226,7 +227,7 @@ export const getCustomerSales = async ({ businessId, customerId, page = 1, limit
     Sale.find(filter).sort({ saleDate: -1 }).skip((p - 1) * l).limit(l).session(session ?? null).lean(),
     Sale.countDocuments(filter).session(session ?? null),
   ]);
-  return { sales: items, page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
+  return { sales: await withSoldByName(items, session), page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
 };
 
 /** Customer payment history (append-only `Payment`; scoped; paginated; read-only). */
@@ -238,7 +239,7 @@ export const getCustomerPayments = async ({ businessId, customerId, page = 1, li
     Payment.find(filter).sort({ createdAt: -1 }).skip((p - 1) * l).limit(l).session(session ?? null).lean(),
     Payment.countDocuments(filter).session(session ?? null),
   ]);
-  return { payments: items, page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
+  return { payments: await withReceivedByName(items, session), page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
 };
 
 /** Read-only customer outstanding due derived from `Sale.dueAmount`. Never fabricates or mutates. */
