@@ -216,8 +216,8 @@ test('reconciliation: recomputes from append-only ledger; matches; detects drift
 
   let recon = await reconcileStock({ businessId, productId });
   assert.equal(recon.matches, true);
-  assert.deepEqual(recon.stored, { full: 7, empty: 4, damaged: 1, rejected: 1 });
-  assert.deepEqual(recon.recomputed, { full: 7, empty: 4, damaged: 1, rejected: 1 });
+  assert.deepEqual(recon.stored, { full: 7, empty: 4, damaged: 1, rejected: 1, accessory: 0 });
+  assert.deepEqual(recon.recomputed, { full: 7, empty: 4, damaged: 1, rejected: 1, accessory: 0 });
   assert.equal(recon.discrepancies.full, 0);
 
   // manually corrupt stored balance -> drift detected (reconciliation is read-only)
