@@ -194,6 +194,10 @@ export const createCatalogRouter = (auth) => {
         nameEn: body.nameEn,
         nameBn: body.nameBn,
         status: body.status,
+        // Optional opening stock: a number (full cylinders / accessory qty)
+        // or { full, empty, damaged, rejected, new, accessory }.
+        openingStock: body.openingStock,
+        actorId: req.auth.userId, // verified actor, for the opening movement
       });
       return res.status(201).json({ product });
     } catch (error) { return next(error); }

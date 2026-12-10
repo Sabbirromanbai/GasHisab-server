@@ -3,7 +3,7 @@ import mongoose from 'mongoose';
 import { withTenant } from '../auth/middleware.js';
 import { ForbiddenError, ValidationError } from '../errors.js';
 import { normalizeIdempotencyKey, requireObjectId } from '../kernel/index.js';
-import { applyManualAdjustment, getStock, reconcileStock, recordOpeningStock } from '../modules/inventory.service.js';
+import { applyManualAdjustment, getStock, listStockMovements, reconcileStock, recordOpeningStock } from '../modules/inventory.service.js';
 
 /**
  * Tenant-secure Inventory API (/api/inventory). Inventory foundation only.
@@ -75,6 +75,25 @@ export const createInventoryRouter = (auth) => {
         warehouseId: warehouseIdFrom(req.query.warehouseId),
       });
       return res.json({ reconciliation });
+    } catch (error) { return next(error); }
+  });
+
+  // GET /api/inventory/movements?productId&from&to&direction&page&limit
+  // Stock in/out history; from/to as YYYY-MM-DD mean whole Dhaka days, so
+  // from=to=today returns today's movements.
+  router.get('/movements', ...tenant, async (req, res, next) => {
+    try {
+      const pageNum = (v, d) => { const n = Number(v); return Number.isSafeInteger(n) && n >= 1 ? n : d; };
+      const result = await listStockMovements({
+        businessId: req.auth.businessId,
+        productId: typeof req.query.productId === 'string' && req.query.productId ? req.query.productId : undefined,
+        from: typeof req.query.from === 'string' ? req.query.from : undefined,
+        to: typeof req.query.to === 'string' ? req.query.to : undefined,
+        direction: req.query.direction === 'in' || req.query.direction === 'out' ? req.query.direction : undefined,
+        page: pageNum(req.query.page, 1),
+        limit: pageNum(req.query.limit, 50),
+      });
+      return res.json(result);
     } catch (error) { return next(error); }
   });
 

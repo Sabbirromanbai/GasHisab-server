@@ -1,7 +1,7 @@
 import express from 'express';
 import { withTenant } from '../auth/middleware.js';
 import { requireObjectId } from '../kernel/index.js';
-import { createCustomer, deactivateCustomer, getCustomer, getCustomerCustody, getCustomerDue, getCustomerPayments, getCustomerSales, listBottlesOut, listCustomers, reconcileCustomerDue, updateCustomer } from '../modules/customer.service.js';
+import { createCustomer, deactivateCustomer, getCustomer, getCustomerCustody, getCustomerDue, getCustomerPayments, getCustomerSales, listBottlesOut, listCustomers, reconcileCustomerDue, recordOpeningDuePayment, updateCustomer } from '../modules/customer.service.js';
 
 /**
  * Tenant-secure Customer Management Foundation API (/api/customers).
@@ -64,12 +64,27 @@ export const createCustomerRouter = (auth) => {
     try { return res.json({ reconciliation: await reconcileCustomerDue({ businessId: req.auth.businessId, customerId: req.params.id }) }); } catch (error) { return next(error); }
   });
 
+  // Pay down a customer's opening due (আগের বাকি); idempotent by key.
+  router.post('/:id/opening-due/payments', ...tenantWrite, async (req, res, next) => {
+    try {
+      const body = bodyOf(req);
+      const result = await recordOpeningDuePayment({
+        businessId: req.auth.businessId, actorId: req.auth.userId, customerId: req.params.id,
+        amountPoisha: body.amountPoisha, amount: body.amount, method: body.method,
+        idempotencyKey: body.idempotencyKey, reference: body.reference, note: body.note, paidAt: body.paidAt,
+      });
+      return res.status(result.idempotentReplay ? 200 : 201).json(result);
+    } catch (error) { return next(error); }
+  });
+
   router.post('/', ...tenantWrite, async (req, res, next) => {
     try {
       const body = bodyOf(req);
       const customer = await createCustomer({
         businessId: req.auth.businessId, actorId: req.auth.userId,
         name: body.name, mobile: body.mobile, phone: body.phone, address: body.address, notes: body.notes, location: body.location, status: body.status,
+        // Opening due (আগের বাকি) in poisha.
+        openingDuePoisha: body.openingDuePoisha, openingDue: body.openingDue,
       });
       return res.status(201).json({ customer });
     } catch (error) { return next(error); }
