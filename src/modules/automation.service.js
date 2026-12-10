@@ -67,6 +67,50 @@ const createNotification = ({ tenantId, type, level, title, body, data, dedupeKe
   businessId: tenantId, type, level, title, body, data, dedupeKey,
 });
 
+// ---------- repairing alerts stored before the label fix ----------
+// Older alerts were saved with a broken product label baked into the
+// text, e.g. title "Low stock: undefinedkg". New alerts use
+// productLabel() and are fine, but the stored rows stay broken — and
+// the 24h dedupe cooldown stops "Check now" from replacing them. So
+// reads repair them: swap the broken token for the product's real
+// label (looked up via data.productId) and save the fixed text back,
+// so the dealer never sees "undefined" and the row heals for good.
+const BROKEN_LABEL = /\b(?:undefined|null)(?:\s+(?:undefined|null))?\s*kg\b|\b(?:undefined|null)\b/gi;
+
+const hasBrokenLabel = (text) => typeof text === 'string' && /\b(?:undefined|null)/i.test(text);
+
+const repairAlertText = (text, label) => (typeof text === 'string'
+  ? text.replace(BROKEN_LABEL, label).replace(/\s+/g, ' ').trim()
+  : text);
+
+const isBrokenAlert = (note) => hasBrokenLabel(note.title)
+  || hasBrokenLabel(note.body)
+  || hasBrokenLabel(note.data?.productName);
+
+/** Repair broken stored alerts in place (and persist). Returns the
+ *  same array with title/body/data.productName fixed. */
+const repairBrokenAlerts = async (tenantId, notes) => {
+  const broken = notes.filter(isBrokenAlert);
+  if (!broken.length) return notes;
+  const productIds = [...new Set(broken.map((n) => n.data?.productId).filter(Boolean))];
+  const products = productIds.length
+    ? await Product.find({ businessId: tenantId, _id: { $in: productIds } })
+      .select('kind brand cylinderSizeKg nameEn nameBn').lean()
+    : [];
+  const labelByProduct = new Map(products.map((p) => [String(p._id), productLabel(p)]));
+  await Promise.all(broken.map(async (note) => {
+    const label = labelByProduct.get(String(note.data?.productId)) ?? 'একটি পণ্য';
+    note.title = repairAlertText(note.title, label);
+    note.body = repairAlertText(note.body, label);
+    if (note.data && hasBrokenLabel(note.data.productName)) note.data.productName = label;
+    await Notification.updateOne(
+      { _id: note._id, businessId: tenantId },
+      { $set: { title: note.title, body: note.body, data: note.data } },
+    );
+  }));
+  return notes;
+};
+
 // ---------- helpers shared with the route layer ----------
 
 /** Normalize a Bangladeshi phone to international digits for wa.me (880...), or null. */
@@ -110,26 +154,38 @@ export const checkLowStock = async (business, { threshold = LOW_STOCK_THRESHOLD,
     if (totalQty >= threshold) continue;
 
     const dedupeKey = `low_stock:${stock.productId}`;
-    if (await recentlyNotified(tenantId, dedupeKey, now)) continue;
-
     // Accessories have no brand/size — productLabel uses their name, so the
     // alert never reads "undefined undefinedkg".
     const label = productLabel(product);
+    const title = `Low stock: ${label}`;
+    const body = `${label} এর stock কমে গেছে — মাত্র ${totalQty}টি আছে (সীমা ${threshold})। তাড়াতাড়ি stock আনুন।`;
+    const data = {
+      productId: String(stock.productId),
+      productName: label,
+      kind: product.kind ?? 'lpg_cylinder',
+      brand: product.brand ?? null,
+      cylinderSizeKg: product.cylinderSizeKg ?? null,
+      fullQty, newQty, accessoryQty, totalQty, threshold,
+    };
+
+    const recent = await Notification.findOne({
+      businessId: tenantId, dedupeKey, createdAt: { $gte: new Date(now.getTime() - COOLDOWN_MS) },
+    }).lean();
+    if (recent) {
+      // Cooldown: no new alert. But a stored alert from before the label
+      // fix ("Low stock: undefinedkg") gets its text refreshed in place,
+      // so "Check now" heals it instead of keeping the broken text.
+      if (isBrokenAlert(recent)) {
+        await Notification.updateOne(
+          { _id: recent._id, businessId: tenantId },
+          { $set: { title, body, data } },
+        );
+      }
+      continue;
+    }
+
     await createNotification({
-      tenantId,
-      type: 'low_stock',
-      level: 'warning',
-      title: `Low stock: ${label}`,
-      body: `${label} এর stock কমে গেছে — মাত্র ${totalQty}টি আছে (সীমা ${threshold})। তাড়াতাড়ি stock আনুন।`,
-      data: {
-        productId: String(stock.productId),
-        productName: label,
-        kind: product.kind ?? 'lpg_cylinder',
-        brand: product.brand ?? null,
-        cylinderSizeKg: product.cylinderSizeKg ?? null,
-        fullQty, newQty, accessoryQty, totalQty, threshold,
-      },
-      dedupeKey,
+      tenantId, type: 'low_stock', level: 'warning', title, body, data, dedupeKey,
     });
     created += 1;
   }
@@ -417,6 +473,9 @@ export const listNotifications = async ({ businessId, page = 1, limit = 50 } = {
     Notification.countDocuments({ businessId: tenantId, isRead: false }),
     Notification.find({ businessId: tenantId }).sort({ createdAt: -1 }).skip((p - 1) * l).limit(l).lean(),
   ]);
+  // Heal alerts stored before the label fix ("Low stock: undefinedkg")
+  // so the dealer never sees "undefined" — repaired text is saved back.
+  await repairBrokenAlerts(tenantId, items);
   return { notifications: items, unreadCount, page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
 };
 
