@@ -97,9 +97,9 @@ test('auth: unauthenticated 401; membership required; reads member, writes owner
   assert.equal((await request('/api/inventory/stock?productId=' + productA._id, { cookie: ownerA.cookie })).status, 400);
   // not a member
   assert.equal((await request('/api/inventory/stock?productId=' + productA._id, { cookie: outsider.cookie, headers: biz(businessA) })).status, 403);
-  // staff read ok
+  // staff stock read ok; reconciliation is owner/admin only (staff RBAC)
   assert.equal((await request('/api/inventory/stock?productId=' + productA._id, { cookie: staffA.cookie, headers: biz(businessA) })).status, 200);
-  assert.equal((await request('/api/inventory/reconciliation?productId=' + productA._id, { cookie: staffA.cookie, headers: biz(businessA) })).status, 200);
+  assert.equal((await request('/api/inventory/reconciliation?productId=' + productA._id, { cookie: staffA.cookie, headers: biz(businessA) })).status, 403);
   // staff write 403
   assert.equal((await request('/api/inventory/opening-stock', { method: 'POST', cookie: staffA.cookie, headers: biz(businessA), body: openingBody() })).status, 403);
   assert.equal((await request('/api/inventory/adjustments', { method: 'POST', cookie: staffA.cookie, headers: biz(businessA), body: adjBody() })).status, 403);

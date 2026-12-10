@@ -458,7 +458,7 @@ test('tenant isolation: another business is denied and cannot see across', async
   assert.equal(crossSupplier.status, 404);
 });
 
-test('staff members may read the account but may not write', async () => {
+test('staff members may neither read the account nor write', async () => {
   const staff = await createAuthUser('refill-staff');
   await BusinessMember.create({ businessId: tenantA.business._id, userId: staff.user._id, role: 'staff' });
 
@@ -466,7 +466,7 @@ test('staff members may read the account but may not write', async () => {
     cookie: staff.cookie,
     headers: tenantA.headers,
   });
-  assert.equal(read.status, 200);
+  assert.equal(read.status, 403);
 
   const write = await request('/api/refill-rates', {
     method: 'POST',

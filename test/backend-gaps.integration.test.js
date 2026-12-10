@@ -321,7 +321,7 @@ test('GET /api/refill-batches/:id returns the full audit trail', async () => {
   assert.equal(batch.requestHash, undefined); // hidden field never leaks
 });
 
-test('refill batch reads are tenant-isolated and staff may read', async () => {
+test('refill batch reads are tenant-isolated and staff may not read', async () => {
   const cross = await request(`/api/refill-batches/${batchOne._id}`, { cookie: tenantB.cookie, headers: tenantB.headers });
   assert.equal(cross.status, 404);
 
@@ -334,10 +334,9 @@ test('refill batch reads are tenant-isolated and staff may read', async () => {
   const staff = await createAuthUser('gaps-staff');
   await BusinessMember.create({ businessId: tenantA.business._id, userId: staff.user._id, role: 'staff' });
   const staffList = await request('/api/refill-batches', { cookie: staff.cookie, headers: tenantA.headers });
-  assert.equal(staffList.status, 200);
-  assert.equal((await staffList.json()).total, 2);
+  assert.equal(staffList.status, 403);
   const staffDetail = await request(`/api/refill-batches/${batchOne._id}`, { cookie: staff.cookie, headers: tenantA.headers });
-  assert.equal(staffDetail.status, 200);
+  assert.equal(staffDetail.status, 403);
 });
 
 test('unauthenticated refill reads return 401', async () => {

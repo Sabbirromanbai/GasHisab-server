@@ -352,9 +352,9 @@ test('tenant isolation: business B sees nothing of A', async () => {
   assert.equal(bVoid.status, 404);
 });
 
-test('role gate: staff can read but cannot write', async () => {
+test('role gate: staff can neither read nor write expenses', async () => {
   const read = await request('/api/expenses', { cookie: staffCookie, headers: tenantA.headers });
-  assert.equal(read.status, 200);
+  assert.equal(read.status, 403);
   const write = await postExpense(tenantA, {
     categoryId: String(transportA._id), amountPoisha: 1000, method: 'cash', idempotencyKey: 'exp-staff',
   }, staffCookie);
