@@ -27,6 +27,14 @@ const customerSchema = new mongoose.Schema(
       default: undefined,
     },
     notes: { type: String, trim: true, maxlength: 1000 },
+    // Opening due (আগের বাকি): amount this customer already owed before
+    // joining GasHisab, integer poisha, set once at creation. Paid down via
+    // append-only Payment rows (sourceType 'opening_due'); the remaining
+    // balance is derived in opening-due.js, never cached here.
+    openingDuePoisha: {
+      type: Number, default: 0, min: 0,
+      validate: { validator: Number.isSafeInteger, message: 'Opening due must be a whole number of poisha.' },
+    },
     status: {
       type: String,
       enum: ['active', 'inactive'],

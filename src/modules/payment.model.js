@@ -8,10 +8,14 @@ const paymentSchema = new mongoose.Schema(
       required: true,
       immutable: true,
     },
+    // What this payment settles: a Sale (default, historical rows) or a
+    // customer's opening due (আগের বাকি) which has no sale behind it.
+    sourceType: { type: String, enum: ['sale', 'opening_due'], default: 'sale', immutable: true },
     saleId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Sale',
-      required: true,
+      // Required for sale payments; an opening-due payment has no sale.
+      required: function requiredForSale() { return this.sourceType !== 'opening_due'; },
       immutable: true,
     },
     paidAt: { type: Date, immutable: true }, // optional; `createdAt` remains available

@@ -15,7 +15,9 @@ import Customer from './customer.model.js';
 import Payment from './payment.model.js';
 import Sale from './sale.model.js';
 import User from './user.model.js';
-import { NotFoundError, ValidationError } from '../errors.js';
+import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
+import { inTransaction, normalizeIdempotencyKey } from '../kernel/index.js';
+import { openingDueByCustomer } from './opening-due.js';
 import { requireObjectId } from '../kernel/index.js';
 
 const MAX = 1000;
@@ -109,7 +111,7 @@ const assertNoDuplicateMobile = async (businessId, mobile, { excludeId } = {}) =
 
 // ---------- CRUD ----------
 
-export const createCustomer = async ({ businessId, actorId, name, mobile, phone, address, notes, location, status = 'active' } = {}) => {
+export const createCustomer = async ({ businessId, actorId, name, mobile, phone, address, notes, location, status = 'active', openingDuePoisha, openingDue } = {}) => {
   const tenantId = requireTenant(businessId);
   await requireActiveBusiness(tenantId);
   await requireActor(actorId, tenantId);
@@ -117,6 +119,11 @@ export const createCustomer = async ({ businessId, actorId, name, mobile, phone,
   const mobileValue = mobile !== undefined ? normalizeMobile(mobile) : normalizeMobile(phone ?? null);
   const phoneValue = phone !== undefined ? normalizeMobile(phone) : (mobile !== undefined ? mobileValue : undefined);
   if (status !== 'active' && status !== 'inactive') throw new ValidationError('status must be active or inactive.', 'INVALID_STATUS');
+  // Opening due (আগের বাকি), integer poisha; `openingDue` is an accepted alias.
+  const openingDueValue = openingDuePoisha ?? openingDue ?? 0;
+  if (!Number.isSafeInteger(openingDueValue) || openingDueValue < 0) {
+    throw new ValidationError('আগের বাকির টাকা ০ বা তার বেশি পুরো টাকার অঙ্ক হতে হবে।', 'INVALID_OPENING_DUE');
+  }
   await assertNoDuplicateMobile(tenantId, mobileValue ?? phoneValue);
 
   const [customer] = await Customer.create([{
@@ -124,6 +131,7 @@ export const createCustomer = async ({ businessId, actorId, name, mobile, phone,
     mobile: mobileValue ?? undefined, phone: phoneValue ?? mobileValue ?? undefined,
     address: optionalString(address, 'address', 500), notes: optionalString(notes, 'notes', MAX),
     location: validateLocation(location) ?? undefined, status,
+    openingDuePoisha: openingDueValue,
   }]);
   return customer;
 };
@@ -137,10 +145,32 @@ export const listCustomers = async ({ businessId, status, search, page = 1, limi
     filter.$or = [{ name: re }, { phone: re }, { mobile: re }];
   }
   const { page: p, limit: l } = pageParams(page, limit);
-  const [items, total] = await Promise.all([
+  const [found, total] = await Promise.all([
     Customer.find(filter).sort({ name: 1 }).skip((p - 1) * l).limit(l).session(session ?? null).lean(),
     Customer.countDocuments(filter).session(session ?? null),
   ]);
+  // Outstanding due per listed customer: sale due + remaining opening due.
+  const ids = found.map((c) => c._id);
+  const [dueSales, openingDues] = await Promise.all([
+    ids.length ? Sale.find({ businessId: tenantId, customerId: { $in: ids }, status: { $ne: 'cancelled' }, dueAmount: { $gt: 0 } })
+      .select('customerId dueAmount').session(session ?? null).lean() : [],
+    openingDueByCustomer(tenantId, { customerIds: ids, session }),
+  ]);
+  const saleDueByCustomer = new Map();
+  for (const sale of dueSales) {
+    const key = String(sale.customerId);
+    saleDueByCustomer.set(key, (saleDueByCustomer.get(key) ?? 0) + sale.dueAmount);
+  }
+  const items = found.map((c) => {
+    const opening = openingDues.get(String(c._id));
+    const openingDueRemainingPoisha = opening?.openingDueRemainingPoisha ?? 0;
+    return {
+      ...c,
+      openingDuePoisha: c.openingDuePoisha ?? 0,
+      openingDueRemainingPoisha,
+      outstandingDuePoisha: (saleDueByCustomer.get(String(c._id)) ?? 0) + openingDueRemainingPoisha,
+    };
+  });
   return { customers: items, page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
 };
 
@@ -223,10 +253,62 @@ export const getCustomerDue = async ({ businessId, customerId, session } = {}) =
     outstandingDuePoisha += sale.dueAmount;
     if (sale.dueAmount > 0) salesWithDue += 1;
   }
+  const opening = (await openingDueByCustomer(requireTenant(businessId), { customerIds: [customer._id], session })).get(String(customer._id));
+  const openingDuePoisha = customer.openingDuePoisha ?? 0;
+  const openingDueRemainingPoisha = opening?.openingDueRemainingPoisha ?? 0;
   return {
     customerId: customer._id, salesCount: sales.length, salesWithDue,
-    totalSoldPoisha, totalPaidPoisha, outstandingDuePoisha,
+    totalSoldPoisha, totalPaidPoisha,
+    openingDuePoisha,
+    openingDuePaidPoisha: openingDuePoisha - openingDueRemainingPoisha,
+    openingDueRemainingPoisha,
+    // Total due = sale due + remaining আগের বাকি.
+    outstandingDuePoisha: outstandingDuePoisha + openingDueRemainingPoisha,
   };
+};
+
+/**
+ * Record a payment against a customer's opening due (আগের বাকি).
+ * Append-only Payment (sourceType 'opening_due'); idempotent by key;
+ * never more than the remaining opening due.
+ */
+export const recordOpeningDuePayment = async ({ businessId, actorId, customerId, amountPoisha, amount, method = 'cash', idempotencyKey, reference, note, paidAt } = {}) => {
+  const tenantId = requireTenant(businessId);
+  await requireActiveBusiness(tenantId);
+  const actor = await requireActor(actorId, tenantId);
+  const customer = await getCustomer(customerId, tenantId);
+  const value = amountPoisha ?? amount;
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new ValidationError('টাকার পরিমাণ ঠিকভাবে দিন — ০-এর বেশি একটি পুরো টাকার অঙ্ক হতে হবে।', 'INVALID_AMOUNT');
+  }
+  if (!['cash', 'bkash', 'nagad', 'bank', 'other'].includes(method)) {
+    throw new ValidationError('Payment-এর মাধ্যম ঠিকভাবে বেছে নিন (cash / bkash / nagad / bank)।', 'INVALID_METHOD');
+  }
+  const key = normalizeIdempotencyKey(idempotencyKey);
+  const paidDate = paidAt ? new Date(paidAt) : undefined;
+  if (paidDate && Number.isNaN(paidDate.getTime())) throw new ValidationError('তারিখ ঠিকভাবে দিন।', 'INVALID_DATE');
+
+  return inTransaction(async (session) => {
+    const existing = await Payment.findOne({ businessId: tenantId, idempotencyKey: key }).session(session).lean();
+    if (existing) {
+      if (existing.sourceType !== 'opening_due' || String(existing.customerId) !== String(customer._id) || existing.amount !== value) {
+        throw new ConflictError('এই payment আগেই অন্য তথ্য দিয়ে জমা হয়েছে। আবার চেষ্টা করুন।', 'IDEMPOTENCY_CONFLICT');
+      }
+      return { payment: existing, idempotentReplay: true };
+    }
+    const opening = (await openingDueByCustomer(tenantId, { customerIds: [customer._id], session })).get(String(customer._id));
+    const remaining = opening?.openingDueRemainingPoisha ?? 0;
+    if (remaining <= 0) throw new ValidationError('এই customer-এর আগের বাকি নেই।', 'NO_OPENING_DUE');
+    if (value > remaining) {
+      throw new ValidationError(`আগের বাকি আছে ${remaining / 100} টাকা — তার বেশি টাকা নেওয়া যাবে না।`, 'AMOUNT_EXCEEDS_OPENING_DUE');
+    }
+    const [payment] = await Payment.create([{
+      businessId: tenantId, sourceType: 'opening_due', customerId: customer._id,
+      amount: value, method, reference, note, paidAt: paidDate,
+      receivedBy: actor, idempotencyKey: key,
+    }], { session, ordered: true });
+    return { payment, idempotentReplay: false, openingDueRemainingPoisha: remaining - value };
+  });
 };
 
 /**

@@ -38,6 +38,8 @@ import Sale from './sale.model.js';
 import Stock from './stock.model.js';
 import { DHAKA_OFFSET_MS, dhakaDayRange, dhakaMonthRange, getDashboard, sumPoisha } from './report.service.js';
 import { requireObjectId } from '../kernel/index.js';
+import { productLabel } from './product-label.js';
+import { openingDueByCustomer } from './opening-due.js';
 
 export const LOW_STOCK_THRESHOLD = 10;
 export const COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -95,18 +97,24 @@ export const checkLowStock = async (business, { threshold = LOW_STOCK_THRESHOLD,
   const stocks = await Stock.find({ businessId: tenantId }).lean();
   let created = 0;
   for (const stock of stocks) {
-    // Sellable = refilled full cylinders + brand-new cylinders.
+    // Sellable = refilled full cylinders + brand-new cylinders; accessories
+    // keep their on-hand quantity in accessoryQty (they have no full/new
+    // buckets, so counting only those would alert on every accessory).
     const fullQty = stock.fullQty ?? 0;
     const newQty = stock.newQty ?? 0;
-    const totalQty = fullQty + newQty;
+    const accessoryQty = stock.accessoryQty ?? 0;
+    const product = await Product.findOne({ _id: stock.productId, businessId: tenantId })
+      .select('kind brand cylinderSizeKg nameEn nameBn').lean();
+    if (!product || product.kind === 'service') continue; // services hold no stock
+    const totalQty = product.kind === 'accessory' ? accessoryQty : fullQty + newQty;
     if (totalQty >= threshold) continue;
 
     const dedupeKey = `low_stock:${stock.productId}`;
     if (await recentlyNotified(tenantId, dedupeKey, now)) continue;
 
-    const product = await Product.findOne({ _id: stock.productId, businessId: tenantId })
-      .select('brand cylinderSizeKg').lean();
-    const label = product ? `${product.brand} ${product.cylinderSizeKg}kg` : 'একটি product';
+    // Accessories have no brand/size — productLabel uses their name, so the
+    // alert never reads "undefined undefinedkg".
+    const label = productLabel(product);
     await createNotification({
       tenantId,
       type: 'low_stock',
@@ -115,9 +123,11 @@ export const checkLowStock = async (business, { threshold = LOW_STOCK_THRESHOLD,
       body: `${label} এর stock কমে গেছে — মাত্র ${totalQty}টি আছে (সীমা ${threshold})। তাড়াতাড়ি stock আনুন।`,
       data: {
         productId: String(stock.productId),
-        brand: product?.brand ?? null,
-        cylinderSizeKg: product?.cylinderSizeKg ?? null,
-        fullQty, newQty, totalQty, threshold,
+        productName: label,
+        kind: product.kind ?? 'lpg_cylinder',
+        brand: product.brand ?? null,
+        cylinderSizeKg: product.cylinderSizeKg ?? null,
+        fullQty, newQty, accessoryQty, totalQty, threshold,
       },
       dedupeKey,
     });
@@ -137,6 +147,15 @@ export const checkDueReminders = async (business, { now = new Date() } = {}) => 
   }).select('customerId dueAmount saleDate createdAt').lean();
 
   const byCustomer = new Map();
+  // Opening due (আগের বাকি) is due too; its age counts from customer creation.
+  const openingDues = await openingDueByCustomer(tenantId);
+  for (const [key, opening] of openingDues) {
+    byCustomer.set(key, {
+      customerId: opening.customer._id,
+      duePoisha: opening.openingDueRemainingPoisha,
+      oldest: opening.customer.createdAt ?? null,
+    });
+  }
   for (const sale of sales) {
     const key = String(sale.customerId);
     const entry = byCustomer.get(key) ?? { customerId: sale.customerId, duePoisha: 0, oldest: null };
@@ -286,6 +305,9 @@ const aggregateMonth = async (tenantId, range) => {
     expenseTotalPoisha,
     estimatedProfitPoisha: marginPoisha - expenseTotalPoisha,
     totalQuantitySold: sumPoisha(sales.flatMap((s) => s.items.map((i) => i.quantity))),
+    // Accessories are not cylinders — keep the counts separate.
+    cylinderQuantitySold: sumPoisha(sales.flatMap((s) => s.items.filter((i) => i.kind !== 'accessory').map((i) => i.quantity))),
+    accessoryQuantitySold: sumPoisha(sales.flatMap((s) => s.items.filter((i) => i.kind === 'accessory').map((i) => i.quantity))),
   };
 };
 
@@ -331,7 +353,7 @@ export const generateMonthlyReport = async (business, target) => {
     profitChangePct: previous.salesCount > 0 ? pctChange(summary.estimatedProfitPoisha, previous.estimatedProfitPoisha) : null,
   };
 
-  let body = `${monthKey} মাসের বিক্রি ${formatTaka(summary.saleTotalPoisha)} টাকা, আদায় ${formatTaka(summary.cashCollectedPoisha)} টাকা, নতুন বাকি ${formatTaka(summary.newDuePoisha)} টাকা, খরচ ${formatTaka(summary.expenseTotalPoisha)} টাকা, আনুমানিক লাভ ${formatTaka(summary.estimatedProfitPoisha)} টাকা, মোট সিলিন্ডার বিক্রি ${summary.totalQuantitySold}টি।`;
+  let body = `${monthKey} মাসের বিক্রি ${formatTaka(summary.saleTotalPoisha)} টাকা, আদায় ${formatTaka(summary.cashCollectedPoisha)} টাকা, নতুন বাকি ${formatTaka(summary.newDuePoisha)} টাকা, খরচ ${formatTaka(summary.expenseTotalPoisha)} টাকা, আনুমানিক লাভ ${formatTaka(summary.estimatedProfitPoisha)} টাকা, মোট সিলিন্ডার বিক্রি ${summary.cylinderQuantitySold}টি, আনুষঙ্গিক বিক্রি ${summary.accessoryQuantitySold}টি।`;
   if (comparison.saleChangePct !== null) {
     body += ` আগের মাসের তুলনায় বিক্রি ${Math.abs(comparison.saleChangePct)}% ${changeWord(comparison.saleChangePct)}।`;
   }

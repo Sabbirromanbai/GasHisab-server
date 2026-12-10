@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import Brand from './brand.model.js';
 import CylinderSize from './cylinder-size.model.js';
 import Product from './product.model.js';
+import Stock from './stock.model.js';
+import StockMovement from './stock-movement.model.js';
 import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
 import { inTransaction, requireObjectId } from '../kernel/index.js';
 
@@ -200,9 +202,42 @@ export const createCylinderSize = async ({ scope = 'business', businessId, code,
  * `brand` + `cylinderSizeKg` (legacy) remain required; `brandId`/`cylinderSizeId`
  * are optional shared-or-owned references; `kind`, `sku`, bilingual names additive.
  */
+/**
+ * Normalize the optional opening stock given at product creation.
+ * A plain number means "this many on hand": full cylinders for an LPG
+ * product, accessory quantity for an accessory. An object may state each
+ * bucket ({ full, empty, damaged, rejected, new, accessory }); missing
+ * buckets are 0. Returns null when no opening stock was given.
+ */
+const normalizeOpeningStock = (openingStock, kind) => {
+  if (openingStock === undefined || openingStock === null || openingStock === '') return null;
+  const buckets = { full: 0, empty: 0, damaged: 0, rejected: 0, new: 0, accessory: 0 };
+  const check = (value) => {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new ValidationError('শুরুর stock-এর সংখ্যা ০ বা তার বেশি পুরো সংখ্যা হতে হবে।', 'INVALID_OPENING_STOCK');
+    }
+    return value;
+  };
+  if (typeof openingStock === 'number') {
+    buckets[kind === 'accessory' ? 'accessory' : 'full'] = check(openingStock);
+  } else if (typeof openingStock === 'object' && !Array.isArray(openingStock)) {
+    for (const bucket of Object.keys(buckets)) {
+      if (openingStock[bucket] !== undefined && openingStock[bucket] !== null) buckets[bucket] = check(openingStock[bucket]);
+    }
+    // Friendly aliases the client may send.
+    if (openingStock.quantity !== undefined && openingStock.quantity !== null) {
+      buckets[kind === 'accessory' ? 'accessory' : 'full'] = check(openingStock.quantity);
+    }
+  } else {
+    throw new ValidationError('শুরুর stock-এর সংখ্যা ঠিকভাবে দিন।', 'INVALID_OPENING_STOCK');
+  }
+  return buckets;
+};
+
 export const createProduct = async ({
   businessId, kind = 'lpg_cylinder', brand, cylinderSizeKg, purchasePrice, sellingPrice,
   brandId, cylinderSizeId, sku, nameEn, nameBn, status = 'active',
+  openingStock, actorId,
 } = {}) => {
   const tenantId = requireObjectId(businessId, 'business id');
   if (!['lpg_cylinder', 'accessory', 'service'].includes(kind)) {
@@ -212,6 +247,11 @@ export const createProduct = async ({
   const cleanNameBn = typeof nameBn === 'string' && nameBn.trim() ? nameBn.trim() : undefined;
   if (kind === 'accessory' && !cleanNameEn && !cleanNameBn) {
     throw new ValidationError('An accessory needs a name.', 'INVALID_NAME');
+  }
+  const opening = normalizeOpeningStock(openingStock, kind);
+  const openingTotal = opening ? Object.values(opening).reduce((sum, n) => sum + n, 0) : 0;
+  if (openingTotal > 0 && !actorId) {
+    throw new ValidationError('শুরুর stock দিতে হলে আবার login করে চেষ্টা করুন।', 'INVALID_OPENING_STOCK');
   }
 
   return inTransaction(async (session) => {
@@ -247,6 +287,42 @@ export const createProduct = async ({
       nameBn: cleanNameBn,
       status,
     }], { session, ordered: true });
+
+    // Optional opening stock, in the SAME transaction: initial Stock row +
+    // append-only opening movements, exactly like POST /inventory/opening-stock.
+    if (opening && openingTotal > 0) {
+      await Stock.create([{
+        businessId: tenantId,
+        productId: product._id,
+        warehouseId: null,
+        fullQty: opening.full,
+        emptyQty: opening.empty,
+        damagedQty: opening.damaged,
+        rejectedQty: opening.rejected,
+        newQty: opening.new,
+        accessoryQty: opening.accessory,
+        version: 1,
+      }], { session, ordered: true });
+      const groupId = new mongoose.Types.ObjectId();
+      const movements = Object.entries(opening)
+        .filter(([, quantity]) => quantity > 0)
+        .map(([stockBucket, quantity]) => ({
+          businessId: tenantId,
+          productId: product._id,
+          warehouseId: null,
+          movementType: 'adjustment',
+          quantity,
+          stockBucket,
+          direction: 'in',
+          sourceType: 'opening_stock',
+          sourceId: product._id,
+          movementGroupId: groupId,
+          reason: 'opening stock',
+          createdBy: requireObjectId(actorId, 'actor id'),
+          idempotencyKey: `opening-stock:product:${product._id}#${stockBucket}`,
+        }));
+      await StockMovement.create(movements, { session, ordered: true });
+    }
     return product;
   });
 };

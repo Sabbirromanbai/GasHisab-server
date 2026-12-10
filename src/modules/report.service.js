@@ -40,7 +40,12 @@
  *   `expenseDate` falls in the current Dhaka month (Step 8 Expense module).
  *   Voided expenses are excluded, mirroring cancelled-sale exclusion.
  */
+import Customer from './customer.model.js';
 import Expense from './expense.model.js';
+import Product from './product.model.js';
+import Supplier from './supplier.model.js';
+import { productLabel } from './product-label.js';
+import { openingDueByCustomer } from './opening-due.js';
 import Payment from './payment.model.js';
 import Purchase from './purchase.model.js';
 import RefillBatch from './refill-batch.model.js';
@@ -87,9 +92,33 @@ export const dhakaMonthRange = (instant = new Date()) => {
  * internally converted to [from, toExclusive). Rejects invalid dates,
  * reversed ranges, and ranges longer than 366 days.
  */
+const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+/** Dhaka midnight (UTC instant) of a YYYY-MM-DD calendar date, or null. */
+const dhakaDateOnlyStart = (value) => {
+  if (typeof value !== 'string') return null;
+  const match = DATE_ONLY.exec(value.trim());
+  if (!match) return null;
+  const startMs = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) - DHAKA_OFFSET_MS;
+  // Reject impossible dates (2026-02-31 rolls over in Date.UTC).
+  const check = new Date(startMs + DHAKA_OFFSET_MS);
+  if (check.getUTCFullYear() !== Number(match[1]) || check.getUTCMonth() !== Number(match[2]) - 1 || check.getUTCDate() !== Number(match[3])) return null;
+  return new Date(startMs);
+};
+
 export const validateReportRange = (from, to) => {
-  const fromDate = from instanceof Date ? from : new Date(from);
-  const toDate = to instanceof Date ? to : new Date(to);
+  // A date-only bound ("2026-12-10") means that whole Asia/Dhaka calendar
+  // day: `from` starts at Dhaka midnight and `to` covers its full day.
+  // Without this, from=to=today ended at midnight+1ms and same-day rows
+  // (e.g. today's stock movements) never showed up.
+  const fromDay = dhakaDateOnlyStart(from);
+  const toDay = dhakaDateOnlyStart(to);
+  if ((typeof from === 'string' && DATE_ONLY.test(from.trim()) && !fromDay)
+    || (typeof to === 'string' && DATE_ONLY.test(to.trim()) && !toDay)) {
+    throw new ValidationError('from and to must be valid dates.', 'INVALID_DATE_RANGE');
+  }
+  const fromDate = fromDay ?? (from instanceof Date ? from : new Date(from));
+  const toDate = toDay ? new Date(toDay.getTime() + 24 * 60 * 60 * 1000 - 1)
+    : (to instanceof Date ? to : new Date(to));
   if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
     throw new ValidationError('from and to must be valid dates.', 'INVALID_DATE_RANGE');
   }
@@ -121,6 +150,21 @@ const pageParams = (page, limit) => {
 const paginate = (items, page, limit) => items.slice((page - 1) * limit, page * limit);
 const pageMeta = (total, page, limit) => ({ page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) });
 const effectiveDate = (row) => row.paidAt ?? row.createdAt;
+
+/** id(string) -> display name for customers/suppliers, tenant-scoped. */
+const nameById = async (Model, tenantId, ids, session) => {
+  const unique = [...new Set(ids.filter(Boolean).map(String))];
+  if (unique.length === 0) return new Map();
+  const rows = await Model.find({ businessId: tenantId, _id: { $in: unique } })
+    .select('name phone mobile').session(session ?? null).lean();
+  return new Map(rows.map((row) => [String(row._id), row]));
+};
+
+/** Cylinder vs accessory quantity over sale/purchase line items. */
+const splitQuantities = (rows) => ({
+  cylinderQuantity: sumPoisha(rows.flatMap((r) => r.items.filter((i) => i.kind !== 'accessory').map((i) => i.quantity))),
+  accessoryQuantity: sumPoisha(rows.flatMap((r) => r.items.filter((i) => i.kind === 'accessory').map((i) => i.quantity))),
+});
 
 // ---------- shared read helpers (tenant-scoped, read-only) ----------
 
@@ -167,7 +211,7 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
       .select('items').session(session ?? null).lean(),
     RefillBatch.find({ businessId: tenantId, dispatchedAt: { $gte: day.start, $lt: day.end } })
       .select('items').session(session ?? null).lean(),
-    Stock.find({ businessId: tenantId }).select('fullQty emptyQty damagedQty rejectedQty newQty').session(session ?? null).lean(),
+    Stock.find({ businessId: tenantId }).select('fullQty emptyQty damagedQty rejectedQty newQty accessoryQty').session(session ?? null).lean(),
     Payment.find({ businessId: tenantId }).select('amount paidAt createdAt').session(session ?? null).lean(),
     Expense.find({ businessId: tenantId, status: 'posted', expenseDate: { $gte: month.start, $lt: month.end } })
       .select('amountPoisha').session(session ?? null).lean(),
@@ -175,6 +219,9 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
   ]);
 
   const receiptItems = receipts.flatMap((r) => r.items);
+  const openingDues = await openingDueByCustomer(tenantId, { session });
+  const openingDueRemainingPoisha = sumPoisha([...openingDues.values()].map((o) => o.openingDueRemainingPoisha));
+  const todaySplit = splitQuantities(todaySales);
   const monthIncomePayments = monthPayments.filter((p) => inRange(effectiveDate(p), month));
   const monthSupplierPayments = streams.payments.filter((p) => inRange(effectiveDate(p), month));
 
@@ -186,7 +233,10 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
       // New-cylinder sales today (Sale rows only; refill is NOT a sale).
       sales: {
         count: todaySales.length,
-        quantity: sumPoisha(todaySales.flatMap((s) => s.items.filter((i) => i.kind !== 'accessory').map((i) => i.quantity))),
+        // `quantity` stays the cylinder count (historical); accessories separate.
+        quantity: todaySplit.cylinderQuantity,
+        cylinderQuantity: todaySplit.cylinderQuantity,
+        accessoryQuantity: todaySplit.accessoryQuantity,
         totalPoisha: sumPoisha(todaySales.map((s) => s.total)),
         paidPoisha: sumPoisha(todaySales.map((s) => s.paidAmount)),
         duePoisha: sumPoisha(todaySales.map((s) => s.dueAmount)),
@@ -205,9 +255,14 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
     },
     // Outstanding customer due: sum of Sale.dueAmount, non-cancelled sales.
     customerDue: {
-      outstandingDuePoisha: sumPoisha(allDueSales.map((s) => s.dueAmount)),
+      // Sale due + remaining opening due (আগের বাকি).
+      outstandingDuePoisha: sumPoisha(allDueSales.map((s) => s.dueAmount)) + openingDueRemainingPoisha,
+      openingDueRemainingPoisha,
       salesWithDue: allDueSales.filter((s) => s.dueAmount > 0).length,
-      customersWithDue: new Set(allDueSales.filter((s) => s.dueAmount > 0 && s.customerId).map((s) => String(s.customerId))).size,
+      customersWithDue: new Set([
+        ...allDueSales.filter((s) => s.dueAmount > 0 && s.customerId).map((s) => String(s.customerId)),
+        ...openingDues.keys(),
+      ]).size,
     },
     // Supplier streams kept SEPARATE; never combined into one balance.
     supplierDue: {
@@ -226,6 +281,9 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
       damagedQty: sumPoisha(stocks.map((s) => s.damagedQty ?? 0)),
       rejectedQty: sumPoisha(stocks.map((s) => s.rejectedQty ?? 0)),
       newQty: sumPoisha(stocks.map((s) => s.newQty ?? 0)),
+      // Accessories are ordinary stock, never cylinders — reported apart.
+      accessoryQty: sumPoisha(stocks.map((s) => s.accessoryQty ?? 0)),
+      cylinderQty: sumPoisha(stocks.map((s) => (s.fullQty ?? 0) + (s.emptyQty ?? 0) + (s.damagedQty ?? 0) + (s.rejectedQty ?? 0) + (s.newQty ?? 0))),
     },
     month: {
       monthStart: month.start, monthEnd: month.end,
@@ -235,7 +293,11 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
       // Outflow = append-only SupplierPayment rows (type=payment, all sourceTypes, counted once) paid this month.
       outflowPoisha: sumPoisha(monthSupplierPayments.map((p) => p.amountPoisha)),
       outflowDefinition: 'Sum of SupplierPayment.amountPoisha (type=payment, all sourceTypes) with paidAt ?? createdAt in the current Asia/Dhaka month.',
-      netPoisha: sumPoisha(monthIncomePayments.map((p) => p.amount)) - sumPoisha(monthSupplierPayments.map((p) => p.amountPoisha)),
+      // Month balance = income − supplier outflow − expenses. Expenses used
+      // to be reported beside the balance but left out of it.
+      netPoisha: sumPoisha(monthIncomePayments.map((p) => p.amount))
+        - sumPoisha(monthSupplierPayments.map((p) => p.amountPoisha))
+        - sumPoisha(monthExpenses.map((e) => e.amountPoisha)),
       // Step 8 Expense: posted expenses dated inside this Dhaka month; voided excluded.
       expensePoisha: sumPoisha(monthExpenses.map((e) => e.amountPoisha)),
     },
@@ -262,8 +324,11 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
   if (type === 'purchases') {
     const filter = { businessId: tenantId, status: 'posted', purchasedAt: window };
     const rows = await Purchase.find(filter).sort({ purchasedAt: -1 }).session(session ?? null).lean();
-    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(rows, p, l), totals: {
+    const suppliers = await nameById(Supplier, tenantId, rows.map((r) => r.supplierId), session);
+    const items = rows.map((r) => ({ ...r, supplierName: suppliers.get(String(r.supplierId))?.name ?? null }));
+    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(items, p, l), totals: {
       count: rows.length,
+      ...splitQuantities(rows),
       totalAmountPoisha: sumPoisha(rows.map((r) => r.totalAmountPoisha)),
       paidPoisha: sumPoisha(rows.map((r) => r.amountPaidPoisha)),
       duePoisha: sumPoisha(rows.map((r) => r.amountDuePoisha)),
@@ -273,9 +338,21 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
   if (type === 'sales') {
     const filter = { businessId: tenantId, status: { $ne: 'cancelled' }, saleDate: window };
     const rows = await Sale.find(filter).sort({ saleDate: -1 }).session(session ?? null).lean();
-    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(rows, p, l), totals: {
+    // Rows carry only customerId; dealers read names, so resolve them here
+    // (walk-in sales without a customer keep customerName: null).
+    const customers = await nameById(Customer, tenantId, rows.map((r) => r.customerId), session);
+    const items = rows.map((r) => {
+      const customer = r.customerId ? customers.get(String(r.customerId)) : null;
+      return {
+        ...r,
+        customerName: customer?.name ?? null,
+        customerPhone: customer ? (customer.mobile ?? customer.phone ?? null) : null,
+      };
+    });
+    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(items, p, l), totals: {
       count: rows.length,
       quantity: sumPoisha(rows.flatMap((r) => r.items.map((i) => i.quantity))),
+      ...splitQuantities(rows),
       totalPoisha: sumPoisha(rows.map((r) => r.total)),
       paidPoisha: sumPoisha(rows.map((r) => r.paidAmount)),
       duePoisha: sumPoisha(rows.map((r) => r.dueAmount)),
@@ -323,10 +400,27 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
       entry.salesCount += 1; entry.totalPoisha += row.total; entry.paidPoisha += row.paidAmount; entry.outstandingDuePoisha += row.dueAmount;
       byCustomer.set(key, entry);
     }
-    const groups = [...byCustomer.values()].sort((a, b) => b.outstandingDuePoisha - a.outstandingDuePoisha);
+    // Merge remaining opening due (আগের বাকি) into each customer's balance;
+    // a customer with only opening due still appears.
+    const openingDues = await openingDueByCustomer(tenantId, { session });
+    for (const [key, opening] of openingDues) {
+      const entry = byCustomer.get(key) ?? { customerId: opening.customer._id, salesCount: 0, totalPoisha: 0, paidPoisha: 0, outstandingDuePoisha: 0 };
+      entry.openingDuePoisha = opening.openingDuePoisha;
+      entry.openingDuePaidPoisha = opening.openingDuePaidPoisha;
+      entry.openingDueRemainingPoisha = opening.openingDueRemainingPoisha;
+      entry.outstandingDuePoisha += opening.openingDueRemainingPoisha;
+      byCustomer.set(key, entry);
+    }
+    const customers = await nameById(Customer, tenantId, [...byCustomer.keys()], session);
+    const groups = [...byCustomer.entries()].map(([key, entry]) => ({
+      openingDuePoisha: 0, openingDuePaidPoisha: 0, openingDueRemainingPoisha: 0, ...entry,
+      customerName: key ? (customers.get(key)?.name ?? null) : null,
+      customerPhone: key ? (customers.get(key)?.mobile ?? customers.get(key)?.phone ?? null) : null,
+    })).sort((a, b) => b.outstandingDuePoisha - a.outstandingDuePoisha);
     return { ...base, ...pageMeta(groups.length, p, l), items: paginate(groups, p, l), totals: {
       customersWithDue: groups.length,
-      outstandingDuePoisha: sumPoisha(rows.map((r) => r.dueAmount)),
+      outstandingDuePoisha: sumPoisha(groups.map((g) => g.outstandingDuePoisha)),
+      openingDueRemainingPoisha: sumPoisha(groups.map((g) => g.openingDueRemainingPoisha)),
     } };
   }
 
@@ -337,6 +431,7 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
       ...streams.payments.map((r) => String(r.supplierId)),
       ...streams.receipts.map((r) => String(r.supplierId)),
     ]);
+    const suppliers = await nameById(Supplier, tenantId, [...ids], session);
     const groups = [...ids].map((id) => {
       const obligations = sumPoisha(streams.purchases.filter((r) => String(r.supplierId) === id).map((r) => r.totalAmountPoisha));
       const purchasePaid = sumPoisha(streams.payments.filter((r) => String(r.supplierId) === id && r.sourceType === 'purchase').map((r) => r.amountPoisha));
@@ -344,7 +439,7 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
         + sumPoisha(streams.replacements.filter((r) => String(r.supplierId) === id).map((r) => r.chargePoisha));
       const refillPaid = sumPoisha(streams.payments.filter((r) => String(r.supplierId) === id && (r.sourceType === 'refill_batch' || r.sourceType === 'advance')).map((r) => r.amountPoisha));
       // Purchase due and refill credit stay as separate fields per supplier.
-      return { supplierId: id, purchaseDuePoisha: obligations - purchasePaid, refillCreditPoisha: charges - refillPaid, combined: false };
+      return { supplierId: id, supplierName: suppliers.get(id)?.name ?? null, purchaseDuePoisha: obligations - purchasePaid, refillCreditPoisha: charges - refillPaid, combined: false };
     }).sort((a, b) => (b.purchaseDuePoisha + b.refillCreditPoisha) - (a.purchaseDuePoisha + a.refillCreditPoisha));
     return { ...base, ...pageMeta(groups.length, p, l), items: paginate(groups, p, l), totals: {
       suppliersWithBalance: groups.length,
@@ -357,10 +452,27 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
   if (type === 'stock-movements') {
     const filter = { businessId: tenantId, createdAt: window };
     const rows = await StockMovement.find(filter).sort({ createdAt: -1 }).session(session ?? null).lean();
-    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(rows, p, l), totals: {
+    const productIds = [...new Set(rows.map((r) => String(r.productId)))];
+    const products = productIds.length
+      ? await Product.find({ businessId: tenantId, _id: { $in: productIds } })
+        .select('kind brand cylinderSizeKg nameEn nameBn').session(session ?? null).lean()
+      : [];
+    const productById = new Map(products.map((prod) => [String(prod._id), prod]));
+    const items = rows.map((r) => {
+      const product = productById.get(String(r.productId));
+      return { ...r, productName: productLabel(product), productKind: product?.kind ?? null };
+    });
+    const qty = (direction, accessory) => sumPoisha(items
+      .filter((r) => r.direction === direction && (r.stockBucket === 'accessory') === accessory)
+      .map((r) => r.quantity));
+    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(items, p, l), totals: {
       count: rows.length,
       quantityIn: sumPoisha(rows.filter((r) => r.direction === 'in').map((r) => r.quantity)),
       quantityOut: sumPoisha(rows.filter((r) => r.direction === 'out').map((r) => r.quantity)),
+      cylinderQuantityIn: qty('in', false),
+      cylinderQuantityOut: qty('out', false),
+      accessoryQuantityIn: qty('in', true),
+      accessoryQuantityOut: qty('out', true),
     } };
   }
 
@@ -369,8 +481,15 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
   // Rows created before every bucket was set on insert may be missing
   // a quantity field (e.g. accessory rows without newQty) — report
   // them as 0 so clients never receive undefined quantities.
+  const stockProducts = found.length
+    ? await Product.find({ businessId: tenantId, _id: { $in: [...new Set(found.map((r) => String(r.productId)))] } })
+      .select('kind brand cylinderSizeKg nameEn nameBn').session(session ?? null).lean()
+    : [];
+  const stockProductById = new Map(stockProducts.map((prod) => [String(prod._id), prod]));
   const rows = found.map((r) => ({
     ...r,
+    productName: productLabel(stockProductById.get(String(r.productId))),
+    productKind: stockProductById.get(String(r.productId))?.kind ?? null,
     fullQty: r.fullQty ?? 0,
     emptyQty: r.emptyQty ?? 0,
     damagedQty: r.damagedQty ?? 0,
@@ -385,5 +504,6 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
     rejectedQty: sumPoisha(rows.map((r) => r.rejectedQty ?? 0)),
     newQty: sumPoisha(rows.map((r) => r.newQty ?? 0)),
     accessoryQty: sumPoisha(rows.map((r) => r.accessoryQty ?? 0)),
+    cylinderQty: sumPoisha(rows.map((r) => r.fullQty + r.emptyQty + r.damagedQty + r.rejectedQty + r.newQty)),
   } };
 };

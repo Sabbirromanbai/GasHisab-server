@@ -32,6 +32,7 @@ import StockMovement from './stock-movement.model.js';
 import User from './user.model.js';
 import Warehouse from './warehouse.model.js';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../errors.js';
+import { productLabel } from './product-label.js';
 import { inTransaction, requireObjectId, normalizeIdempotencyKey } from '../kernel/index.js';
 
 export const BUCKETS = Object.freeze(['full', 'empty', 'damaged', 'rejected', 'accessory']);
@@ -372,4 +373,57 @@ export const reconcileStock = async ({ businessId, productId, warehouseId = null
     unreconciledMovements: unreconciled,
     stock: stock ?? null,
   };
+};
+
+/**
+ * Stock "in and out" history for the dealer: newest movements first,
+ * optionally for one product and/or one Asia/Dhaka date range. `from`/`to`
+ * accept a YYYY-MM-DD Dhaka calendar date (whole day, inclusive — so
+ * from=to=today returns today's movements) or a full timestamp.
+ * Each row carries productName so the client never shows a bare id.
+ */
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+const movementRangeBound = (value, isEnd) => {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+    const [y, m, d] = value.trim().split('-').map(Number);
+    const startMs = Date.UTC(y, m - 1, d) - DHAKA_OFFSET_MS;
+    return new Date(isEnd ? startMs + 24 * 60 * 60 * 1000 : startMs);
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) throw new ValidationError('তারিখ ঠিকভাবে দিন।', 'INVALID_DATE_RANGE');
+  return isEnd ? new Date(date.getTime() + 1) : date;
+};
+
+export const listStockMovements = async ({ businessId, productId, from, to, direction, page = 1, limit = 50, session } = {}) => {
+  const tenantId = requireTenant(businessId);
+  const filter = { businessId: tenantId };
+  if (productId) filter.productId = await requireOwnedProduct(tenantId, productId, session ?? null);
+  if (direction === 'in' || direction === 'out') filter.direction = direction;
+  const start = movementRangeBound(from, false);
+  const end = movementRangeBound(to, true);
+  if (start && end && end <= start) throw new ValidationError('শেষের তারিখ শুরুর তারিখের আগে হতে পারবে না।', 'INVALID_DATE_RANGE');
+  if (start || end) {
+    filter.createdAt = {};
+    if (start) filter.createdAt.$gte = start;
+    if (end) filter.createdAt.$lt = end;
+  }
+  const p = Number.isSafeInteger(page) && page >= 1 ? page : 1;
+  const l = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(100, limit) : 50;
+  const [total, rows] = await Promise.all([
+    StockMovement.countDocuments(filter).session(session ?? null),
+    StockMovement.find(filter).sort({ createdAt: -1 }).skip((p - 1) * l).limit(l).session(session ?? null).lean(),
+  ]);
+  const productIds = [...new Set(rows.map((r) => String(r.productId)))];
+  const products = productIds.length
+    ? await Product.find({ businessId: tenantId, _id: { $in: productIds } })
+      .select('kind brand cylinderSizeKg nameEn nameBn').session(session ?? null).lean()
+    : [];
+  const byId = new Map(products.map((prod) => [String(prod._id), prod]));
+  const movements = rows.map((r) => ({
+    ...r,
+    productName: productLabel(byId.get(String(r.productId))),
+    productKind: byId.get(String(r.productId))?.kind ?? null,
+  }));
+  return { movements, page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
 };

@@ -14,6 +14,7 @@ import StockMovement from './stock-movement.model.js';
 import SupplierPayment from './supplier-payment.model.js';
 import Supplier from './supplier.model.js';
 import RefillReplacementReceipt from './refill-replacement-receipt.model.js';
+import { productLabel } from './product-label.js';
 
 const toId = (value) => new mongoose.Types.ObjectId(value);
 const idString = (value) => String(value);
@@ -133,7 +134,7 @@ export const createRefillRate = async ({
   requireValue(supplierId, 'supplierId is required.');
   requireValue(productId, 'productId is required.');
   requireValue(createdBy, 'createdBy is required.');
-  if (!isPoisha(unitRatePoisha)) throw new ValidationError('Rate must be a non-negative safe integer amount in poisha.', 'INVALID_RATE');
+  if (!isPoisha(unitRatePoisha)) throw new ValidationError('Refill rate-এর টাকা ঠিকভাবে দিন — ০ বা তার বেশি পুরো টাকার অঙ্ক হতে হবে।', 'INVALID_RATE');
 
   const tenantId = toId(businessId);
   const supplierBusinessId = toId(supplierId);
@@ -194,7 +195,7 @@ export const dispatchRefillBatch = async ({
   const requestedItems = items.map(({ productId, quantity }) => {
     requireValue(productId, 'Every batch item requires a productId.');
     if (!Number.isSafeInteger(quantity) || quantity < 1) {
-      throw new ValidationError('Dispatch quantities must be positive whole numbers.', 'INVALID_QUANTITY');
+      throw new ValidationError('পাঠানোর সিলিন্ডার সংখ্যা ১ বা তার বেশি পুরো সংখ্যা হতে হবে।', 'INVALID_QUANTITY');
     }
     return { productId: toId(productId), quantity };
   });
@@ -254,7 +255,7 @@ export const dispatchRefillBatch = async ({
         })
           .sort({ effectiveFrom: -1 })
           .session(session);
-        if (!rate) throw new ValidationError('No effective refill rate exists for a batch product and supplier.', 'REFILL_RATE_NOT_FOUND');
+        if (!rate) throw new ValidationError(`এই পণ্যের refill rate সেট করা নেই (${productLabel(product)})। আগে Refill rates থেকে এই supplier-এর জন্য rate সেট করুন, তারপর আবার পাঠান।`, 'REFILL_RATE_NOT_FOUND');
 
         snapshots.push({
           productId: product._id,
@@ -288,7 +289,7 @@ export const dispatchRefillBatch = async ({
           { session, runValidators: true },
         );
         if (stockUpdate.matchedCount !== 1) {
-          throw new ConflictError('Insufficient empty-cylinder stock to dispatch the refill batch.', 'INSUFFICIENT_EMPTY_STOCK');
+          throw new ConflictError('এতগুলো খালি সিলিন্ডার stock-এ নেই। খালি সিলিন্ডারের সংখ্যা কমিয়ে আবার চেষ্টা করুন।', 'INSUFFICIENT_EMPTY_STOCK');
         }
         dispatchMovements.push(addStockMovement({
           businessId: tenantId,
@@ -332,10 +333,10 @@ export const recordRefillReceipt = async ({
   const requestedItems = items.map(({ batchItemId, fullQty = 0, rejectedQty = 0, damagedQty = 0 }) => {
     requireValue(batchItemId, 'Every receipt item requires a batchItemId.');
     if (![fullQty, rejectedQty, damagedQty].every(isWholeQuantity)) {
-      throw new ValidationError('Received, rejected, and damaged quantities must be non-negative whole numbers.', 'INVALID_QUANTITY');
+      throw new ValidationError('ভালো / rejected / damaged — প্রতিটি সংখ্যা ০ বা তার বেশি পুরো সংখ্যা হতে হবে।', 'INVALID_QUANTITY');
     }
     if (fullQty + rejectedQty + damagedQty === 0) {
-      throw new ValidationError('Every receipt item must contain at least one cylinder.', 'INVALID_QUANTITY');
+      throw new ValidationError('কমপক্ষে ১টি সিলিন্ডার পেয়েছেন এমন সংখ্যা দিন (ভালো, rejected বা damaged)।', 'INVALID_QUANTITY');
     }
     return { batchItemId: toId(batchItemId), fullQty, rejectedQty, damagedQty };
   });
@@ -383,7 +384,7 @@ export const recordRefillReceipt = async ({
 
         const totalQty = requested.fullQty + requested.rejectedQty + requested.damagedQty;
         if (!Number.isSafeInteger(totalQty) || totalQty > batchItem.dispatchedQty - batchItem.receivedQty) {
-          throw new ConflictError('Receipt quantity exceeds the remaining dispatch quantity.', 'RECEIPT_EXCEEDS_DISPATCH');
+          throw new ConflictError('পাওয়া সিলিন্ডারের সংখ্যা পাঠানো বাকি সংখ্যার চেয়ে বেশি হতে পারবে না। সংখ্যাটা ঠিক করে আবার দিন।', 'RECEIPT_EXCEEDS_DISPATCH');
         }
         const chargePoisha = requested.fullQty * batchItem.unitRatePoisha;
         if (!isPoisha(chargePoisha)) throw new ValidationError('Receipt charge exceeds the safe integer range.', 'AMOUNT_TOO_LARGE');
@@ -603,7 +604,7 @@ export const recordReplacementReceipt = async ({
   requireValue(idempotencyKey?.trim(), 'idempotencyKey is required.');
   requireValue(receivedBy, 'receivedBy is required.');
   if (!Number.isSafeInteger(quantity) || quantity < 1) throw new ValidationError('Replacement quantity must be a positive whole number.', 'INVALID_QUANTITY');
-  if (!isPoisha(chargePoisha)) throw new ValidationError('Replacement charge must be a non-negative safe integer in poisha.', 'INVALID_CHARGE');
+  if (!isPoisha(chargePoisha)) throw new ValidationError('Replacement-এর চার্জের টাকা ঠিকভাবে দিন — ০ বা তার বেশি পুরো টাকার অঙ্ক হতে হবে।', 'INVALID_CHARGE');
 
   const tenantId = toId(businessId);
   const replacementResolutionId = toId(resolutionId);
@@ -721,7 +722,7 @@ export const recordSupplierPayment = async ({
   requireValue(idempotencyKey?.trim(), 'idempotencyKey is required.');
   requireValue(paidBy, 'paidBy is required.');
   if (!Number.isSafeInteger(amountPoisha) || amountPoisha < 1) {
-    throw new ValidationError('Supplier payment must be a positive safe integer amount in poisha.', 'INVALID_AMOUNT');
+    throw new ValidationError('টাকার পরিমাণ ঠিকভাবে দিন — ০-এর বেশি একটি পুরো টাকার অঙ্ক হতে হবে।', 'INVALID_AMOUNT');
   }
   if (!['cash', 'bkash', 'nagad', 'bank', 'other'].includes(method)) throw new ValidationError('Unsupported supplier payment method.', 'INVALID_METHOD');
   if (!['dispatch', 'receiving', 'later'].includes(timing)) throw new ValidationError('Payment timing must be dispatch, receiving, or later.', 'INVALID_TIMING');
