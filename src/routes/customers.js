@@ -69,7 +69,7 @@ export const createCustomerRouter = (auth) => {
       const body = bodyOf(req);
       const customer = await createCustomer({
         businessId: req.auth.businessId, actorId: req.auth.userId,
-        name: body.name, mobile: body.mobile, phone: body.phone, address: body.address, notes: body.notes, status: body.status,
+        name: body.name, mobile: body.mobile, phone: body.phone, address: body.address, notes: body.notes, location: body.location, status: body.status,
       });
       return res.status(201).json({ customer });
     } catch (error) { return next(error); }
@@ -80,7 +80,7 @@ export const createCustomerRouter = (auth) => {
       const body = bodyOf(req);
       const customer = await updateCustomer({
         businessId: req.auth.businessId, actorId: req.auth.userId, customerId: req.params.id,
-        name: body.name, mobile: body.mobile, phone: body.phone, address: body.address, notes: body.notes, status: body.status,
+        name: body.name, mobile: body.mobile, phone: body.phone, address: body.address, notes: body.notes, location: body.location, status: body.status,
       });
       return res.json({ customer });
     } catch (error) { return next(error); }

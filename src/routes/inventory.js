@@ -21,7 +21,7 @@ import { applyManualAdjustment, getStock, reconcileStock, recordOpeningStock } f
  *  - NOT Purchase / NOT Sales / NOT transfers.
  */
 
-const BUCKETS = new Set(['full', 'empty', 'damaged', 'rejected']);
+const BUCKETS = new Set(['full', 'empty', 'damaged', 'rejected', 'accessory']);
 const MAX_NOTE = 1000;
 const MAX_REASON = 500;
 const MAX_SOURCE_TYPE = 64;
@@ -97,6 +97,12 @@ export const createInventoryRouter = (auth) => {
         }
         quantities[bucket] = value;
       }
+      if (q.accessory !== undefined && q.accessory !== null) {
+        if (typeof q.accessory !== 'number' || !Number.isSafeInteger(q.accessory) || q.accessory < 0) {
+          throw new ValidationError('quantities.accessory must be a non-negative whole number.', 'INVALID_QUANTITIES');
+        }
+        quantities.accessory = q.accessory;
+      }
 
       const result = await recordOpeningStock({
         businessId: req.auth.businessId,
@@ -120,7 +126,7 @@ export const createInventoryRouter = (auth) => {
       const body = bodyOf(req);
       const idempotencyKey = normalizeIdempotencyKey(body.idempotencyKey); // required
 
-      if (!BUCKETS.has(body.bucket)) throw new ValidationError('bucket must be one of: full, empty, damaged, rejected.', 'INVALID_BUCKET');
+      if (!BUCKETS.has(body.bucket)) throw new ValidationError('bucket must be one of: full, empty, damaged, rejected, accessory.', 'INVALID_BUCKET');
       if (typeof body.delta !== 'number' || !Number.isSafeInteger(body.delta) || body.delta === 0) {
         throw new ValidationError('delta must be a non-zero whole number.', 'INVALID_DELTA');
       }
