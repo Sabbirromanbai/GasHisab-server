@@ -88,6 +88,8 @@ const updateStockForReceipt = async ({ businessId, productId, receivedBy, receip
       emptyQty: 0,
       rejectedQty: 0,
       damagedQty: 0,
+      newQty: 0,
+      accessoryQty: 0,
     };
     for (const field of Object.keys(increments)) delete initialStock[field];
 

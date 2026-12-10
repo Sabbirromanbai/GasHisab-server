@@ -365,7 +365,19 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
   }
 
   // current-stock (snapshot; range validated above when supplied, not applied)
-  const rows = await Stock.find({ businessId: tenantId }).sort({ productId: 1 }).session(session ?? null).lean();
+  const found = await Stock.find({ businessId: tenantId }).sort({ productId: 1 }).session(session ?? null).lean();
+  // Rows created before every bucket was set on insert may be missing
+  // a quantity field (e.g. accessory rows without newQty) — report
+  // them as 0 so clients never receive undefined quantities.
+  const rows = found.map((r) => ({
+    ...r,
+    fullQty: r.fullQty ?? 0,
+    emptyQty: r.emptyQty ?? 0,
+    damagedQty: r.damagedQty ?? 0,
+    rejectedQty: r.rejectedQty ?? 0,
+    newQty: r.newQty ?? 0,
+    accessoryQty: r.accessoryQty ?? 0,
+  }));
   return { ...base, ...pageMeta(rows.length, p, l), items: paginate(rows, p, l), totals: {
     fullQty: sumPoisha(rows.map((r) => r.fullQty ?? 0)),
     emptyQty: sumPoisha(rows.map((r) => r.emptyQty ?? 0)),

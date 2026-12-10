@@ -285,7 +285,7 @@ export const applyManualAdjustment = async ({
     }
 
     // Ensure a balance row exists WITHOUT assuming quantities (explicit zero row; not opening stock).
-    await Stock.updateOne(filter, { $setOnInsert: { fullQty: 0, emptyQty: 0, damagedQty: 0, rejectedQty: 0, accessoryQty: 0, version: 0 } }, { upsert: true, session, setDefaultsOnInsert: false });
+    await Stock.updateOne(filter, { $setOnInsert: { fullQty: 0, emptyQty: 0, damagedQty: 0, rejectedQty: 0, newQty: 0, accessoryQty: 0, version: 0 } }, { upsert: true, session, setDefaultsOnInsert: false });
 
     const deltaFilter = { ...filter };
     if (expectedVersion !== undefined) deltaFilter.version = requireInteger(expectedVersion, 'expected version'); // optimistic concurrency

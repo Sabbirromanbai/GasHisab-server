@@ -138,7 +138,7 @@ export const createPurchase = async ({
       for (const item of items) {
         await Stock.updateOne(
           { businessId: tenantId, productId: item.productId, warehouseId: null },
-          { $setOnInsert: { fullQty: 0, emptyQty: 0, damagedQty: 0, rejectedQty: 0, warehouseId: null }, $inc: { newQty: item.quantity, version: 1 } },
+          { $setOnInsert: { fullQty: 0, emptyQty: 0, damagedQty: 0, rejectedQty: 0, accessoryQty: 0, warehouseId: null }, $inc: { newQty: item.quantity, version: 1 } },
           { upsert: true, session, runValidators: true, setDefaultsOnInsert: false },
         );
         movements.push({
