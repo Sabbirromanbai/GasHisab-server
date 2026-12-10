@@ -18,8 +18,9 @@ import {
  * Tenant routes (/api/subscription) use the standard guard chain:
  * `businessId` comes from the verified X-Business-Id tenant context and
  * `actorId` from the session — never from the body. Checkout is an
- * owner/admin write (it spends the business's money); reads are open to
- * every active member.
+ * owner/admin write (it spends the business's money). Status read is
+ * open to every active member (staff lock banner); payment history
+ * is owner/admin only.
  *
  * The webhook (/api/subscription/webhook) is PUBLIC by design: it is the
  * gateway's server-to-server IPN endpoint. It carries no session and no
@@ -47,7 +48,7 @@ export const createSubscriptionRouter = (auth, { gateway, checkoutUrls } = {}) =
   });
 
   // The tenant's own payment history (newest first).
-  router.get('/payments', ...tenant, async (req, res, next) => {
+  router.get('/payments', ...tenantWrite, async (req, res, next) => {
     try {
       const payments = await listSubscriptionPayments({ businessId: req.auth.businessId });
       return res.json({ payments });

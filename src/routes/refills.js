@@ -10,7 +10,8 @@ import { createRefillRate, dispatchRefillBatch, getRefillBatch, getSupplierAccou
  * dispatch. Rates are append-only versions (a "new rate" supersedes; history
  * is never edited). `businessId` comes only from the verified tenant context
  * (X-Business-Id header flow); actor ids are `req.auth.userId`; neither is
- * ever read from the request body. Owner/admin writes; member reads.
+ * ever read from the request body. Owner/admin only (reads too) —
+ * staff never see plant/refill money.
  *
  * Mounts:
  *   /api/refill-rates   — createRefillRateRouter
@@ -18,7 +19,7 @@ import { createRefillRate, dispatchRefillBatch, getRefillBatch, getSupplierAccou
  *   /api/refills        — createRefillRouter (issue resolutions, replacement
  *                         receipts, supplier payments, supplier refill account)
  *
- * Reads: rates and batches are listable (member reads, paginated) and a
+ * Reads: rates and batches are listable (owner/admin, paginated) and a
  * batch detail returns its receipts, issue resolutions, replacement
  * receipts and payments. Rates stay append-only — there is no rate update
  * or delete endpoint by design.
@@ -29,7 +30,7 @@ const queryString = (v) => (typeof v === 'string' && v.trim() ? v : undefined);
 
 export const createRefillRateRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // owner/admin only — staff have no access to this module
   const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   // list rate versions (newest first); filter by supplierId / productId
@@ -69,7 +70,7 @@ export const createRefillRateRouter = (auth) => {
 
 export const createRefillBatchRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // owner/admin only — staff have no access to this module
   const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   // list batches (newest dispatch first); filter by supplierId / status
@@ -140,7 +141,7 @@ export const createRefillBatchRouter = (auth) => {
 
 export const createRefillRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // owner/admin only — staff have no access to this module
   const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   // resolve rejected/damaged cylinders from a receipt: replace | return | hold

@@ -6,14 +6,15 @@ import { createSupplier, deactivateSupplier, getSupplier, getSupplierBalanceSumm
 /**
  * Tenant-secure Supplier Management Foundation API (/api/suppliers).
  * `businessId` from verified tenant; `actor`=req.auth.userId; never body.
- * Owner/admin writes; member reads. NOT destructive; NOT Supplier Returns.
+ * Owner/admin only (reads too) — staff never see suppliers.
+ * NOT destructive; NOT Supplier Returns.
  */
 const bodyOf = (req) => (req.body && typeof req.body === 'object' ? req.body : {});
 const pageNum = (v, d) => { const n = Number(v); return Number.isSafeInteger(n) && n >= 1 ? n : d; };
 
 export const createSupplierRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // owner/admin only — staff have no access to this module
   const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   router.get('/', ...tenant, async (req, res, next) => {

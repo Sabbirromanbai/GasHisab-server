@@ -6,15 +6,18 @@ import { createCustomer, deactivateCustomer, getCustomer, getCustomerCustody, ge
 /**
  * Tenant-secure Customer Management Foundation API (/api/customers).
  * `businessId` from verified tenant; `actor`=req.auth.userId; never body.
- * Owner/admin writes; member reads. NOT destructive delete; NOT financial.
+ * Staff may add customers + collect opening due; edit/deactivate is
+ * owner/admin. Member reads. NOT destructive delete.
  */
 const bodyOf = (req) => (req.body && typeof req.body === 'object' ? req.body : {});
 const pageNum = (v, d) => { const n = Number(v); return Number.isSafeInteger(n) && n >= 1 ? n : d; };
 
 export const createCustomerRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
-  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true }); // reads: any active member
+  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // edit/deactivate/reconciliation: owner/admin
+  // Staff may add a customer and collect opening due at the counter.
+  const staffWrite = withTenant(auth, ['owner', 'admin', 'staff'], { requireActiveSubscription: true });
 
   router.get('/', ...tenant, async (req, res, next) => {
     try {
@@ -60,12 +63,12 @@ export const createCustomerRouter = (auth) => {
     try { return res.json(await getCustomerDue({ businessId: req.auth.businessId, customerId: req.params.id })); } catch (error) { return next(error); }
   });
 
-  router.get('/:id/due/reconciliation', ...tenant, async (req, res, next) => {
+  router.get('/:id/due/reconciliation', ...tenantWrite, async (req, res, next) => {
     try { return res.json({ reconciliation: await reconcileCustomerDue({ businessId: req.auth.businessId, customerId: req.params.id }) }); } catch (error) { return next(error); }
   });
 
   // Pay down a customer's opening due (আগের বাকি); idempotent by key.
-  router.post('/:id/opening-due/payments', ...tenantWrite, async (req, res, next) => {
+  router.post('/:id/opening-due/payments', ...staffWrite, async (req, res, next) => {
     try {
       const body = bodyOf(req);
       const result = await recordOpeningDuePayment({
@@ -77,7 +80,7 @@ export const createCustomerRouter = (auth) => {
     } catch (error) { return next(error); }
   });
 
-  router.post('/', ...tenantWrite, async (req, res, next) => {
+  router.post('/', ...staffWrite, async (req, res, next) => {
     try {
       const body = bodyOf(req);
       const customer = await createCustomer({

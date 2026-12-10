@@ -6,17 +6,20 @@ import { createSale, getSale, getSaleDue, getSalePayments, listSales, recordSale
 /**
  * Tenant-secure New Cylinder Sales Foundation API (/api/sales).
  * NOT Sales Returns/refunds/advance/multi-warehouse. `businessId` from verified
- * tenant; `actorId`=req.auth.userId; never body. Owner/admin writes; member reads.
+ * tenant; `actorId`=req.auth.userId; never body. Staff may create sales
+ * + collect payments; member reads; reconciliation owner/admin.
  */
 const bodyOf = (req) => (req.body && typeof req.body === 'object' ? req.body : {});
 
 export const createSaleRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
-  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, [], { requireActiveSubscription: true }); // reads: any active member
+  const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // reconciliation: owner/admin
+  // Staff (salesmen) sell + collect due — that is their whole job.
+  const staffWrite = withTenant(auth, ['owner', 'admin', 'staff'], { requireActiveSubscription: true });
 
   // read-only sale stock reconciliation (`newQty` vs append-only sale ledger); scoped business+product
-  router.get('/reconciliation/stock', ...tenant, async (req, res, next) => {
+  router.get('/reconciliation/stock', ...tenantWrite, async (req, res, next) => {
     try {
       const reconciliation = await reconcileSaleStock({ businessId: req.auth.businessId, productId: req.query.productId });
       return res.json({ reconciliation });
@@ -46,12 +49,12 @@ export const createSaleRouter = (auth) => {
     try { return res.json({ payments: await getSalePayments(req.params.id, req.auth.businessId) }); } catch (error) { return next(error); }
   });
 
-  router.get('/:id/reconciliation', ...tenant, async (req, res, next) => {
+  router.get('/:id/reconciliation', ...tenantWrite, async (req, res, next) => {
     try { return res.json({ reconciliation: await reconcileSalePayment({ businessId: req.auth.businessId, saleId: req.params.id }) }); } catch (error) { return next(error); }
   });
 
-  // create + post new-cylinder sale; owner/admin; idempotent; dealer-defined selling prices
-  router.post('/', ...tenantWrite, async (req, res, next) => {
+  // create + post new-cylinder sale; owner/admin/staff; idempotent; dealer-defined selling prices
+  router.post('/', ...staffWrite, async (req, res, next) => {
     try {
       const body = bodyOf(req);
       const sale = await createSale({
@@ -69,8 +72,8 @@ export const createSaleRouter = (auth) => {
     } catch (error) { return next(error); }
   });
 
-  // append-only customer sale payment; owner/admin; idempotent; no overpayment
-  router.post('/:id/payments', ...tenantWrite, async (req, res, next) => {
+  // append-only customer sale payment; owner/admin/staff; idempotent; no overpayment
+  router.post('/:id/payments', ...staffWrite, async (req, res, next) => {
     try {
       const body = bodyOf(req);
       const payment = await recordSalePayment({

@@ -9,7 +9,8 @@ import {
 /**
  * Tenant-secure Expense API (/api/expenses, /api/expense-categories).
  * Phase 2 Step 8. `businessId` from verified tenant; `actorId`=req.auth.userId;
- * never body. Owner/admin writes; member reads. Expenses are financial
+ * never body. Owner/admin only (reads too) — staff never see expenses.
+ * Expenses are financial
  * records: no DELETE route exists — corrections go through `/:id/void`.
  */
 const bodyOf = (req) => (req.body && typeof req.body === 'object' ? req.body : {});
@@ -18,7 +19,7 @@ const queryString = (v) => (typeof v === 'string' && v.trim() ? v : undefined);
 
 export const createExpenseRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // owner/admin only — staff have no access to this module
   const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   router.get('/', ...tenant, async (req, res, next) => {
@@ -79,7 +80,7 @@ export const createExpenseRouter = (auth) => {
 
 export const createExpenseCategoryRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // owner/admin only — staff have no access to this module
   const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   // list (seeds the starter defaults on first access)

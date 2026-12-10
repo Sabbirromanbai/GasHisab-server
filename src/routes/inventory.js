@@ -67,7 +67,7 @@ export const createInventoryRouter = (auth) => {
   });
 
   // GET /api/inventory/reconciliation?productId&warehouseId
-  router.get('/reconciliation', ...tenant, async (req, res, next) => {
+  router.get('/reconciliation', ...tenantWrite, async (req, res, next) => {
     try {
       const reconciliation = await reconcileStock({
         businessId: req.auth.businessId,

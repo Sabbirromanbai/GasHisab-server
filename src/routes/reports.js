@@ -5,14 +5,14 @@ import { getDashboard, getReport } from '../modules/report.service.js';
 /**
  * Tenant-secure Dashboard & Reports API (/api/reports). READ-ONLY.
  * `businessId` from verified tenant middleware only; never from query/body.
- * Reports are reads, so every tenant role (owner/admin/staff) may access.
+ * Owner/admin only — reports show profit/money, staff never see them.
  */
 const pageNum = (v, d) => { const n = Number(v); return Number.isSafeInteger(n) && n >= 1 ? n : d; };
 const dateParam = (v) => (typeof v === 'string' && v.trim() ? v : undefined);
 
 export const createReportRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // owner/admin only — staff have no access to this module
 
   router.get('/dashboard', ...tenant, async (req, res, next) => {
     try {

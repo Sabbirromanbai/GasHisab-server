@@ -7,13 +7,14 @@ import { createPurchase, getPurchase, getPurchaseDue, getPurchasePayments, getPu
  * Tenant-secure Purchase foundation API (/api/purchases). NEW-CYLINDER purchase
  * only. NOT Sales, NOT Customer Sale Returns, NOT Supplier Returns, NOT
  * Purchase Returns. `businessId` from verified tenant; `actorId`/`paidBy`
- * = req.auth.userId; never body. Owner/admin writes; member reads.
+ * = req.auth.userId; never body. Owner/admin only (reads too) —
+ * staff never see purchase cost/supplier money.
  */
 const bodyOf = (req) => (req.body && typeof req.body === 'object' ? req.body : {});
 
 export const createPurchaseRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // owner/admin only — staff have no access to this module
   const tenantWrite = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true });
 
   router.get('/', ...tenant, async (req, res, next) => {

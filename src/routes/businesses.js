@@ -7,6 +7,13 @@ import {
   updateBusinessMember,
   updateBusinessProfile,
 } from '../modules/business.service.js';
+import {
+  createStaffAccount,
+  getMyToday,
+  listStaff,
+  listStaffActivity,
+  resetStaffPassword,
+} from '../modules/staff.service.js';
 
 /**
  * Express router for /api/businesses.
@@ -43,6 +50,83 @@ export const createBusinessRouter = (auth) => {
       return res.status(201).json({ business });
     } catch (error) {
       // Status/code mapping lives in the central HTTP mapper, never here.
+      return next(error);
+    }
+  });
+
+  // ---- Staff (salesman) accounts ----
+  // Owner manages staff; staff themselves only get /staff/me/today.
+  // Creating a staff account needs an active subscription (a locked
+  // business cannot grow its team); listing/activity/reset stay open
+  // like member management, so the owner can always deactivate or
+  // reset a staff login even while billing is locked.
+
+  // POST /api/businesses/staff — owner creates a staff login.
+  router.post('/staff', ...withTenant(auth, ['owner'], { requireActiveSubscription: true }), async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const staff = await createStaffAccount({
+        businessId: req.auth.businessId,
+        actorId: req.auth.userId,
+        name: body.name,
+        email: body.email,
+        password: body.password,
+        phone: body.phone,
+      });
+      return res.status(201).json({ staff });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  // GET /api/businesses/staff — owner: staff list + today's numbers.
+  router.get('/staff', ...withTenant(auth, ['owner']), async (req, res, next) => {
+    try {
+      const staff = await listStaff({ businessId: req.auth.businessId });
+      return res.json({ staff });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  // GET /api/businesses/staff/activity?userId= — owner: recent staff
+  // sales + due collections (registered before /staff/:userId routes).
+  router.get('/staff/activity', ...withTenant(auth, ['owner']), async (req, res, next) => {
+    try {
+      const activity = await listStaffActivity({
+        businessId: req.auth.businessId,
+        userId: typeof req.query.userId === 'string' ? req.query.userId : undefined,
+      });
+      return res.json({ activity });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  // GET /api/businesses/staff/me/today — any member: own today numbers
+  // (the staff home screen; owners/admins see their own too).
+  router.get('/staff/me/today', ...withTenant(auth, [], { requireActiveSubscription: true }), async (req, res, next) => {
+    try {
+      const today = await getMyToday({ businessId: req.auth.businessId, userId: req.auth.userId });
+      return res.json({ today });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  // POST /api/businesses/staff/:userId/reset-password — owner sets a
+  // new password for a staff member (old sessions are invalidated).
+  router.post('/staff/:userId/reset-password', ...withTenant(auth, ['owner']), async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await resetStaffPassword({
+        businessId: req.auth.businessId,
+        actorId: req.auth.userId,
+        userId: req.params.userId,
+        password: body.password,
+      });
+      return res.json(result);
+    } catch (error) {
       return next(error);
     }
   });

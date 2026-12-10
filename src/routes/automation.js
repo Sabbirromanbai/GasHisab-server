@@ -6,14 +6,15 @@ import { listNotifications, markNotificationRead, runAutomationsForBusiness } fr
 /**
  * Tenant-secure Automation Center API (/api/automation).
  * `businessId` comes only from verified tenant middleware; never body/query.
- * Reads + run-now are open to every tenant role; marking read is a write
- * to the caller's own business only (enforced by the tenant-scoped update).
+ * Owner/admin only — staff (salesmen) have no automation access.
+ * Marking read is a write to the caller's own business only
+ * (enforced by the tenant-scoped update).
  */
 const pageNum = (v, d) => { const n = Number(v); return Number.isSafeInteger(n) && n >= 1 ? n : d; };
 
 export const createAutomationRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, [], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, ['owner', 'admin'], { requireActiveSubscription: true }); // owner/admin only — staff have no access to this module
 
   // Notification bell: newest first + unread count.
   router.get('/notifications', ...tenant, async (req, res, next) => {
