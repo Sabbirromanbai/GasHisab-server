@@ -463,3 +463,75 @@ test('uddoktapay client: documented wire shape for checkout + verify (stubbed fe
   const unconfigured = createUddoktaPayClient({});
   assert.equal(unconfigured.isConfigured(), false);
 });
+
+// ---- One free trial per user (Phase 2B Task 5, option A) ----
+
+const createBusinessViaApi = async (cookie, label) => {
+  const res = await request('/api/businesses', {
+    method: 'POST', cookie, body: JSON.stringify({ name: unique(label) }),
+  });
+  assert.equal(res.status, 201);
+  return res.json();
+};
+
+test('one trial per user: second business starts unpaid (expired), first trial untouched', async () => {
+  const firstRowBefore = await Subscription.findOne({ businessId: tenantA.businessId }).lean();
+  const { business, trialGranted } = await createBusinessViaApi(ownerA.cookie, 'Dealer A Second');
+  assert.equal(trialGranted, false);
+  const row = await Subscription.findOne({ businessId: business._id }).lean();
+  assert.equal(row.status, 'expired');
+  assert.equal(new Date(row.currentPeriodEnd).getTime(), new Date(row.currentPeriodStart).getTime());
+  const res = await request('/api/subscription', {
+    cookie: ownerA.cookie, headers: { 'x-business-id': String(business._id) },
+  });
+  assert.equal(res.status, 200);
+  const { subscription } = await res.json();
+  assert.equal(subscription.status, 'expired');
+  assert.equal(subscription.isTrial, false);
+  assert.equal(subscription.daysLeft, 0);
+  // Existing business/trial unchanged (no retroactive change).
+  const firstRowAfter = await Subscription.findOne({ businessId: tenantA.businessId }).lean();
+  assert.equal(firstRowAfter.status, firstRowBefore.status);
+  assert.equal(
+    new Date(firstRowAfter.currentPeriodEnd).getTime(),
+    new Date(firstRowBefore.currentPeriodEnd).getTime(),
+  );
+  // Claim stamp points at the first (trial) business.
+  const owner = await User.findById(ownerA.user._id).lean();
+  assert.ok(owner.freeTrialClaimedAt);
+  assert.equal(String(owner.freeTrialBusinessId), tenantA.businessId);
+});
+
+test('one trial per user: pre-policy owner (model-created business) gets no new trial', async () => {
+  const { business, trialGranted } = await createBusinessViaApi(tenantB.cookie, 'Dealer B Second');
+  assert.equal(trialGranted, false);
+  const row = await Subscription.findOne({ businessId: business._id }).lean();
+  assert.equal(row.status, 'expired');
+});
+
+test('one trial per user: staff member first own business gets trial, second does not', async () => {
+  const first = await createBusinessViaApi(staffCookieA, 'Staff Own Shop');
+  assert.equal(first.trialGranted, true);
+  const firstRow = await Subscription.findOne({ businessId: first.business._id }).lean();
+  assert.equal(firstRow.status, 'trial');
+  const second = await createBusinessViaApi(staffCookieA, 'Staff Second Shop');
+  assert.equal(second.trialGranted, false);
+  const secondRow = await Subscription.findOne({ businessId: second.business._id }).lean();
+  assert.equal(secondRow.status, 'expired');
+});
+
+test('one trial per user: concurrent creates grant exactly one trial', async () => {
+  const fresh = await createAuthUser('trial-race');
+  const [a, b] = await Promise.all([
+    createBusinessViaApi(fresh.cookie, 'Race Shop One'),
+    createBusinessViaApi(fresh.cookie, 'Race Shop Two'),
+  ]);
+  assert.deepEqual([a.trialGranted, b.trialGranted].sort(), [false, true]);
+  const rows = await Subscription.find({
+    businessId: { $in: [a.business._id, b.business._id] },
+  }).lean();
+  assert.deepEqual(rows.map((r) => r.status).sort(), ['expired', 'trial']);
+  const user = await User.findById(fresh.user._id).lean();
+  assert.ok(user.freeTrialClaimedAt);
+  assert.ok([String(a.business._id), String(b.business._id)].includes(String(user.freeTrialBusinessId)));
+});

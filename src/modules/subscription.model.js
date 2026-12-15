@@ -74,6 +74,9 @@ const subscriptionSchema = new mongoose.Schema(
 
 // One subscription per business, enforced atomically.
 subscriptionSchema.index({ businessId: 1 }, { unique: true });
+// Phase 2D: admin dashboard counts trial/active subscriptions by
+// status + currentPeriodEnd (admin.service getAdminDashboard).
+subscriptionSchema.index({ status: 1, currentPeriodEnd: 1 });
 
 subscriptionSchema.pre('deleteOne', { document: true, query: false }, function preventDocumentDelete() {
   throw new Error('Subscription records cannot be deleted.');

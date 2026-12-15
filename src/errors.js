@@ -76,6 +76,24 @@ export const toHttpError = (error) => {
     return { status: 400, body: { error: 'Invalid request.', code: 'VALIDATION_ERROR' } };
   }
 
+  // Concurrent-modification races are a clean, retryable 409, never a
+  // raw 500: Mongoose optimistic-concurrency VersionError (a save()
+  // racing another write to the same document, e.g. an opening-due
+  // payment bumping the customer `__v`) and Mongo WriteConflict 112
+  // (a write racing a transaction on the same document, e.g. restore
+  // vs a large permanent erase) when they escape a service-level
+  // retry. Services that retry these throw their own ConflictError
+  // first; this is the backstop for every other path.
+  if (error?.name === 'VersionError' || error?.code === 112) {
+    return {
+      status: 409,
+      body: {
+        error: 'This record was updated at the same time. Please try again.',
+        code: 'WRITE_CONFLICT',
+      },
+    };
+  }
+
   if (error?.code === 11000) {
     const field = Object.keys(error.keyPattern ?? {})[0];
     return {

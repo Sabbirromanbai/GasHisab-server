@@ -34,7 +34,7 @@ import Sale from './sale.model.js';
 import User from './user.model.js';
 import { assertActiveOwner } from './business.service.js';
 import { dhakaDayRange } from './report.service.js';
-import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../errors.js';
 import { inTransaction, requireObjectId } from '../kernel/index.js';
 
 // Same policy as Better Auth email+password config (src/config/auth.js):
@@ -215,6 +215,17 @@ export const listStaff = async ({ businessId } = {}) => {
  * Owner resets a staff member's password. Updates the credential hash
  * and deletes the staff member's sessions, so every device signed in
  * with the old password is signed out immediately.
+ *
+ * SECURITY: the credential is GLOBAL (one login for every business the
+ * person belongs to), and any user — staff included — can create their
+ * own business and become its owner. Resetting here therefore hands the
+ * employer a working login to EVERYTHING that account can reach, not
+ * just this shop. So the reset is only allowed while this business is
+ * the account's ONLY membership (any role, suspended included — a
+ * suspended membership can be reactivated later) and the account holds
+ * no platform role. A staff member who also owns/admins/works at
+ * another business must recover their password outside this endpoint
+ * (support), never through an employer.
  */
 export const resetStaffPassword = async ({ businessId, actorId, userId, password } = {}) => {
   const tenantId = requireObjectId(businessId, 'business id');
@@ -231,6 +242,36 @@ export const resetStaffPassword = async ({ businessId, actorId, userId, password
       businessId: tenantId, userId: staffUserId, role: 'staff',
     }).select('_id').session(session).lean();
     if (!membership) throw new NotFoundError('Staff পাওয়া যায়নি।', 'STAFF_NOT_FOUND');
+
+    // Serialize against a concurrent createBusiness by this same user:
+    // both transactions write the target's User document, so MongoDB
+    // raises a write conflict on one of them and withTransaction
+    // retries it against a fresh snapshot — the retried reset then
+    // sees the new owner membership below and is blocked. Without
+    // this shared write the two could commit side by side (write
+    // skew) and the employer would hold the password of a brand-new
+    // business owner.
+    const touched = await User.updateOne(
+      { _id: staffUserId },
+      { $set: { updatedAt: new Date() } },
+      { session },
+    );
+    if (touched.matchedCount !== 1) {
+      throw new NotFoundError('Staff পাওয়া যায়নি।', 'STAFF_NOT_FOUND');
+    }
+
+    // Sequential: parallel operations on one session are not allowed.
+    const target = await User.findOne({ _id: staffUserId })
+      .select('platformRole').session(session).lean();
+    const otherMembership = await BusinessMember.findOne({
+      userId: staffUserId, businessId: { $ne: tenantId },
+    }).select('_id').session(session).lean();
+    if (!target || target.platformRole !== 'none' || otherMembership) {
+      throw new ForbiddenError(
+        'নিরাপত্তার জন্য এই staff-এর password এখান থেকে বদলানো যাবে না। Support-এ যোগাযোগ করুন।',
+        'STAFF_PASSWORD_RESET_BLOCKED',
+      );
+    }
 
     const db = mongoose.connection.db;
     const updated = await db.collection('account').updateOne(

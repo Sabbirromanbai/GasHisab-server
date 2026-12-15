@@ -202,7 +202,7 @@ test('owner creates staff account; staff signs in with dealer-set password', asy
   assert.equal(businesses[0].role, 'staff');
 });
 
-test('duplicate staff email is a clear 409; short password is 400', async () => {
+test('duplicate staff email is a clear 409; staff password policy is 12-128', async () => {
   const duplicate = await request('/api/businesses/staff', {
     method: 'POST', cookie: owner.cookie, headers,
     body: JSON.stringify({ name: 'Copy', email: staffEmail.toUpperCase(), password: staffPassword }),
@@ -210,11 +210,18 @@ test('duplicate staff email is a clear 409; short password is 400', async () => 
   assert.equal(duplicate.status, 409);
   assert.equal((await duplicate.json()).code, 'STAFF_EMAIL_EXISTS');
 
-  const weak = await request('/api/businesses/staff', {
-    method: 'POST', cookie: owner.cookie, headers,
-    body: JSON.stringify({ name: 'Weak', email: `weak-${randomBytes(4).toString('hex')}@example.test`, password: 'short' }),
-  });
-  assert.equal(weak.status, 400);
+  // P0 regression: frontend once promised 6+, backend/login require
+  // 12-128. 11 chars (and 129) must be rejected at creation, never
+  // creating an account that cannot sign in.
+  for (const password of ['12345678901', 'x'.repeat(129)]) {
+    const weak = await request('/api/businesses/staff', {
+      method: 'POST', cookie: owner.cookie, headers,
+      body: JSON.stringify({ name: 'Weak', email: `weak-${randomBytes(4).toString('hex')}@example.test`, password }),
+    });
+    assert.equal(weak.status, 400);
+    assert.equal((await weak.json()).code, 'INVALID_PASSWORD');
+  }
+
 });
 
 test('staff adds a customer, creates a sale, collects sale due + opening due', async () => {
@@ -382,6 +389,26 @@ test('owner activity shows staff sale + collections, filterable by userId', asyn
 });
 
 test('owner resets staff password: old password + old session die, new works', async () => {
+  // P0 regression: reset follows the same 12-128 policy; an 11-char
+  // reset is rejected and the current password keeps working.
+  const weakReset = await request(`/api/businesses/staff/${staffId}/reset-password`, {
+    method: 'POST', cookie: owner.cookie, headers,
+    body: JSON.stringify({ password: '12345678901' }),
+  });
+  assert.equal(weakReset.status, 400);
+  assert.equal((await weakReset.json()).code, 'INVALID_PASSWORD');
+  const stillWorks = await signIn(staffEmail, staffPassword);
+  assert.equal(stillWorks.status, 200);
+
+  // Boundary: exactly 12 characters is accepted and can sign in.
+  const boundaryReset = await request(`/api/businesses/staff/${staffId}/reset-password`, {
+    method: 'POST', cookie: owner.cookie, headers,
+    body: JSON.stringify({ password: '123456789012' }),
+  });
+  assert.equal(boundaryReset.status, 200);
+  const boundaryLogin = await signIn(staffEmail, '123456789012');
+  assert.equal(boundaryLogin.status, 200);
+
   const reset = await request(`/api/businesses/staff/${staffId}/reset-password`, {
     method: 'POST', cookie: owner.cookie, headers,
     body: JSON.stringify({ password: newStaffPassword }),
@@ -453,6 +480,92 @@ test('expired subscription blocks staff sale and staff creation', async () => {
     { businessId: business._id },
     { $set: { currentPeriodStart: new Date(), currentPeriodEnd: new Date(Date.now() + 30 * DAY) } },
   );
+});
+
+test('employer cannot reset password of staff who owns/works at another business', async () => {
+  // Attack scenario: the staff login is GLOBAL and any user can create
+  // their own business. Staff does so here and becomes its owner.
+  const ownBusiness = await request('/api/businesses', {
+    method: 'POST', cookie: staffCookie,
+    body: JSON.stringify({
+      name: 'Staff Own LPG',
+      slug: `staff-own-${randomBytes(6).toString('hex')}`,
+    }),
+  });
+  assert.equal(ownBusiness.status, 201);
+  const staffOwnBusiness = (await ownBusiness.json()).business;
+
+  // The employer resetting the global password now would take over
+  // that business — it must be blocked, and the staff password the
+  // employer chose must NOT work.
+  const takeoverPassword = 'employer-takeover-123';
+  const blocked = await request(`/api/businesses/staff/${staffId}/reset-password`, {
+    method: 'POST', cookie: owner.cookie, headers,
+    body: JSON.stringify({ password: takeoverPassword }),
+  });
+  assert.equal(blocked.status, 403);
+  assert.equal((await blocked.json()).code, 'STAFF_PASSWORD_RESET_BLOCKED');
+  assert.equal((await signIn(staffEmail, takeoverPassword)).status, 401);
+  // Staff's real password + session are untouched.
+  assert.equal((await signIn(staffEmail, newStaffPassword)).status, 200);
+  assert.equal((await request('/api/businesses', { cookie: staffCookie })).status, 200);
+
+  // Legitimate reset still works for a staff account whose ONLY
+  // membership is this business.
+  const staff2Email = `staff2-${randomBytes(8).toString('hex')}@example.test`;
+  const created2 = await request('/api/businesses/staff', {
+    method: 'POST', cookie: owner.cookie, headers,
+    body: JSON.stringify({ name: 'Second Salesman', email: staff2Email, password: staffPassword }),
+  });
+  assert.equal(created2.status, 201);
+  const staff2Id = (await created2.json()).staff.userId;
+  const legitReset = await request(`/api/businesses/staff/${staff2Id}/reset-password`, {
+    method: 'POST', cookie: owner.cookie, headers,
+    body: JSON.stringify({ password: newStaffPassword }),
+  });
+  assert.equal(legitReset.status, 200);
+  assert.equal((await signIn(staff2Email, newStaffPassword)).status, 200);
+
+  // Any other membership blocks too — even plain staff elsewhere
+  // (reset would impersonate them in that shop as well).
+  await BusinessMember.create({
+    businessId: staffOwnBusiness._id, userId: staff2Id, role: 'staff', status: 'active',
+  });
+  const blockedElsewhere = await request(`/api/businesses/staff/${staff2Id}/reset-password`, {
+    method: 'POST', cookie: owner.cookie, headers,
+    body: JSON.stringify({ password: takeoverPassword }),
+  });
+  assert.equal(blockedElsewhere.status, 403);
+  assert.equal((await blockedElsewhere.json()).code, 'STAFF_PASSWORD_RESET_BLOCKED');
+
+  // A platform role blocks as well, even with no other membership.
+  await BusinessMember.deleteOne({ businessId: staffOwnBusiness._id, userId: staff2Id });
+  await User.updateOne({ _id: staff2Id }, { $set: { platformRole: 'super_admin' } });
+  try {
+    const blockedPlatform = await request(`/api/businesses/staff/${staff2Id}/reset-password`, {
+      method: 'POST', cookie: owner.cookie, headers,
+      body: JSON.stringify({ password: takeoverPassword }),
+    });
+    assert.equal(blockedPlatform.status, 403);
+    assert.equal((await blockedPlatform.json()).code, 'STAFF_PASSWORD_RESET_BLOCKED');
+  } finally {
+    await User.updateOne({ _id: staff2Id }, { $set: { platformRole: 'none' } });
+  }
+
+  // Back to single-membership staff: reset works again.
+  const resetAgain = await request(`/api/businesses/staff/${staff2Id}/reset-password`, {
+    method: 'POST', cookie: owner.cookie, headers,
+    body: JSON.stringify({ password: staffPassword }),
+  });
+  assert.equal(resetAgain.status, 200);
+  assert.equal((await signIn(staff2Email, staffPassword)).status, 200);
+
+  // Leave the shared fixture as the removal test expects: only the
+  // original staff member listed for this business.
+  const removed2 = await request(`/api/businesses/members/${staff2Id}`, {
+    method: 'DELETE', cookie: owner.cookie, headers,
+  });
+  assert.equal(removed2.status, 200);
 });
 
 test('owner removes staff membership; staff loses tenant access', async () => {

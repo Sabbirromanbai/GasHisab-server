@@ -330,12 +330,37 @@ export const recordSalePayment = async ({
 };
 
 // ---------- reads (tenant-safe) ----------
+
+/**
+ * Add `customerName` / `customerPhone` to lean sale rows with ONE bounded
+ * tenant-scoped $in lookup over the rows' own customer ids, so clients
+ * never need a separate id→name map (and never fetch every customer just
+ * to label a page of sales). Walk-in sales (no customer) and ids that do
+ * not resolve inside this tenant read as `null`, never invented.
+ */
+const withCustomerName = async (businessId, sales, session) => {
+  const ids = [...new Set(sales.map((s) => s.customerId).filter(Boolean).map(String))];
+  const customers = ids.length
+    ? await Customer.find({ businessId, _id: { $in: ids } })
+      .select('name phone mobile').session(session ?? null).lean()
+    : [];
+  const byId = new Map(customers.map((c) => [String(c._id), c]));
+  return sales.map((sale) => {
+    const customer = sale.customerId ? byId.get(String(sale.customerId)) : null;
+    return {
+      ...sale,
+      customerName: customer?.name ?? null,
+      customerPhone: customer ? (customer.mobile ?? customer.phone ?? null) : null,
+    };
+  });
+};
+
 export const getSale = async (saleId, businessId, { session } = {}) => {
   if (!mongoose.isValidObjectId(saleId)) throw new NotFoundError('Sale not found.', 'SALE_NOT_FOUND');
   const tenantId = requireTenant(businessId);
   const sale = await Sale.findOne({ _id: saleId, businessId: tenantId }).session(session ?? null).lean();
   if (!sale) throw new NotFoundError('Sale not found.', 'SALE_NOT_FOUND');
-  const [withName] = await withSoldByName([sale], session);
+  const [withName] = await withCustomerName(tenantId, await withSoldByName([sale], session), session);
   return withName;
 };
 
@@ -345,7 +370,7 @@ export const listSales = async ({ businessId, customerId, status, session } = {}
   if (customerId) filter.customerId = requireObjectId(customerId, 'customer id');
   if (status) filter.status = status;
   const sales = await Sale.find(filter).sort({ saleDate: -1 }).session(session ?? null).lean();
-  return withSoldByName(sales, session);
+  return withCustomerName(tenantId, await withSoldByName(sales, session), session);
 };
 
 export const getSalePayments = async (saleId, businessId, { session } = {}) => {

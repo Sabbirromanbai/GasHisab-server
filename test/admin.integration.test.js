@@ -533,3 +533,262 @@ test('permanent erase: ACTIVE dealer is rejected and survives; soft-deleted deal
   const onlyDeleted = await (await request('/api/admin/businesses?deleted=only', { cookie: adminUser.cookie })).json();
   assert.ok(!onlyDeleted.businesses.map((b) => b.businessId).includes(tenantD.businessId));
 });
+
+// ---------- permanent erase: completeness, rollback, restore race ----------
+
+const eraseSeed = {};
+const nativeDb = () => mongoose.connection.db;
+
+test('permanent erase coverage: TENANT_MODELS covers every model carrying a businessId', async () => {
+  const { readdir } = await import('node:fs/promises');
+  const { TENANT_MODELS } = await import('../src/modules/admin.service.js');
+  const files = (await readdir(new URL('../src/modules/', import.meta.url)))
+    .filter((name) => name.endsWith('.model.js'));
+  assert.ok(files.length >= 25, 'model inventory must not shrink silently');
+  for (const file of files) {
+    const Model = (await import(`../src/modules/${file}`)).default;
+    if (Model.schema.path('businessId')) {
+      assert.ok(
+        TENANT_MODELS.includes(Model),
+        `${Model.modelName} (${file}) carries businessId but is missing from TENANT_MODELS`,
+      );
+    }
+  }
+  // The two collections the old list omitted, named explicitly.
+  const names = TENANT_MODELS.map((Model) => Model.modelName);
+  assert.ok(names.includes('DeliveryTrip'));
+  assert.ok(names.includes('Notification'));
+});
+
+test('permanent erase setup: seeded dealer with a row in every tenant collection', async () => {
+  const { TENANT_MODELS } = await import('../src/modules/admin.service.js');
+  const business = await Business.create({
+    name: unique('Erase LPG'), slug: unique('erase-lpg').toLowerCase(), status: 'deleted', deletedAt: new Date(),
+  });
+  eraseSeed.businessId = business._id;
+
+  const mkUser = async (label, platformRole = 'none') => {
+    const _id = new mongoose.Types.ObjectId();
+    const email = `${label}-${randomBytes(6).toString('hex')}@example.test`;
+    await User.collection.insertOne({
+      _id, name: label, email, status: 'active', platformRole, emailVerified: false,
+    });
+    return { _id, email };
+  };
+  eraseSeed.soleOwner = await mkUser('erase-sole-owner');
+  eraseSeed.soleStaff = await mkUser('erase-sole-staff');
+  // The platform super-admin (partial unique index allows only one) whose
+  // only membership is here: account must survive.
+  eraseSeed.soleAdmin = { _id: adminUser.user._id, email: adminUser.email };
+  // ownerA also belongs to tenantA: shared identity must survive untouched.
+  eraseSeed.sharedUserId = ownerA.user._id;
+
+  for (const [userId, role] of [
+    [eraseSeed.soleOwner._id, 'owner'],
+    [eraseSeed.soleStaff._id, 'staff'],
+    [eraseSeed.soleAdmin._id, 'staff'],
+    [eraseSeed.sharedUserId, 'staff'],
+  ]) {
+    await BusinessMember.collection.insertOne({
+      businessId: business._id, userId, role, status: 'active',
+    });
+  }
+
+  // One marker row per tenant collection (native insert: required-field
+  // validation is irrelevant to whether the erase reaches the row).
+  for (const Model of TENANT_MODELS) {
+    await Model.collection.insertOne({ businessId: business._id, eraseMarker: 'erase-me' });
+  }
+  // Shared catalog + another tenant's rows must survive.
+  const Brand = (await import('../src/modules/brand.model.js')).default;
+  const DeliveryTrip = (await import('../src/modules/delivery-trip.model.js')).default;
+  await Brand.collection.insertOne({ businessId: null, eraseMarker: 'shared-keep' });
+  await DeliveryTrip.collection.insertOne({
+    businessId: new mongoose.Types.ObjectId(tenantA.businessId), eraseMarker: 'other-tenant-keep',
+  });
+
+  // Better Auth rows in BOTH key shapes: ObjectId (what the adapter and
+  // staff.service actually write) and legacy string.
+  for (const user of [eraseSeed.soleOwner, eraseSeed.soleStaff]) {
+    await nativeDb().collection('session').insertMany([
+      { userId: user._id, token: `tok-oid-${user.email}` },
+      { userId: String(user._id), token: `tok-str-${user.email}` },
+    ]);
+    await nativeDb().collection('account').insertMany([
+      { userId: user._id, providerId: 'credential', accountId: String(user._id) },
+      { userId: String(user._id), providerId: 'credential', accountId: String(user._id) },
+    ]);
+    await nativeDb().collection('verification').insertOne({
+      identifier: user.email, value: 'reset-token',
+    });
+    // The REAL Better Auth shapes (password.mjs / update-user.mjs):
+    // token in the identifier, owner userId (string) in `value`. The
+    // old email-only purge left these live reset tokens behind.
+    await nativeDb().collection('verification').insertMany([
+      { identifier: `reset-password:tok-${user.email}`, value: String(user._id) },
+      { identifier: `reset-password:tok-oid-${user.email}`, value: user._id },
+      { identifier: `delete-account-tok-${user.email}`, value: String(user._id) },
+    ]);
+  }
+  await nativeDb().collection('session').insertOne({
+    userId: eraseSeed.sharedUserId, token: 'tok-shared-keep',
+  });
+  // Shared and super-admin users keep their verification rows too.
+  await nativeDb().collection('verification').insertMany([
+    { identifier: 'reset-password:tok-shared-keep', value: String(eraseSeed.sharedUserId) },
+    { identifier: 'reset-password:tok-admin-keep', value: String(eraseSeed.soleAdmin._id) },
+  ]);
+});
+
+test('permanent erase rollback: a mid-erase failure leaves every row and the claim untouched', async () => {
+  const { adminPermanentDeleteDealer, TENANT_MODELS } = await import('../src/modules/admin.service.js');
+  const Sale = (await import('../src/modules/sale.model.js')).default;
+  const original = Sale.collection.deleteMany;
+  Sale.collection.deleteMany = async () => { throw new Error('injected erase failure'); };
+  try {
+    await assert.rejects(
+      adminPermanentDeleteDealer({ businessId: eraseSeed.businessId, adminId: adminUser.user._id }),
+      /injected erase failure/,
+    );
+  } finally {
+    Sale.collection.deleteMany = original;
+  }
+  const business = await Business.collection.findOne({ _id: eraseSeed.businessId });
+  assert.ok(business, 'business must survive a rolled-back erase');
+  assert.equal(business.status, 'deleted');
+  assert.equal(business.permanentDeleteClaimedAt, undefined, 'claim must roll back with the erase');
+  for (const Model of TENANT_MODELS) {
+    assert.ok(
+      await Model.collection.countDocuments({ businessId: eraseSeed.businessId }) > 0,
+      `${Model.modelName} rows must survive a rolled-back erase`,
+    );
+  }
+  assert.ok(await User.findById(eraseSeed.soleOwner._id), 'sole owner must survive rollback');
+  assert.ok(await nativeDb().collection('session').countDocuments({ userId: eraseSeed.soleOwner._id }) > 0);
+});
+
+test('permanent erase completeness: all tenant rows, sole users and auth rows gone; shared kept', async () => {
+  const { adminPermanentDeleteDealer, TENANT_MODELS } = await import('../src/modules/admin.service.js');
+  const result = await adminPermanentDeleteDealer({
+    businessId: eraseSeed.businessId, adminId: adminUser.user._id,
+  });
+  assert.equal(result.deleted, true);
+  assert.ok(result.removedDocuments >= TENANT_MODELS.length);
+  assert.equal(result.removedUsers, 2, 'sole owner + sole staff; shared user and super-admin kept');
+
+  assert.equal(await Business.findById(eraseSeed.businessId), null);
+  for (const Model of TENANT_MODELS) {
+    assert.equal(
+      await Model.collection.countDocuments({ businessId: eraseSeed.businessId }), 0,
+      `${Model.modelName} must have no rows left for the erased business`,
+    );
+  }
+  const Brand = (await import('../src/modules/brand.model.js')).default;
+  const DeliveryTrip = (await import('../src/modules/delivery-trip.model.js')).default;
+  assert.equal(await Brand.collection.countDocuments({ eraseMarker: 'shared-keep' }), 1);
+  assert.equal(await DeliveryTrip.collection.countDocuments({ eraseMarker: 'other-tenant-keep' }), 1);
+
+  for (const user of [eraseSeed.soleOwner, eraseSeed.soleStaff]) {
+    assert.equal(await User.findById(user._id), null, 'sole-membership user must be erased');
+    assert.equal(await nativeDb().collection('session').countDocuments({
+      userId: { $in: [user._id, String(user._id)] },
+    }), 0, 'sessions in both key shapes must be purged');
+    assert.equal(await nativeDb().collection('account').countDocuments({
+      $or: [{ userId: { $in: [user._id, String(user._id)] } }, { accountId: String(user._id) }],
+    }), 0, 'credential accounts must be purged');
+    assert.equal(await nativeDb().collection('verification').countDocuments({
+      identifier: user.email,
+    }), 0, 'verification rows keyed by email must be purged');
+    assert.equal(await nativeDb().collection('verification').countDocuments({
+      value: { $in: [user._id, String(user._id)] },
+    }), 0, 'reset/delete verification rows owned via value=userId must be purged');
+  }
+  assert.ok(await User.findById(eraseSeed.sharedUserId), 'shared user must keep their account');
+  assert.equal(await nativeDb().collection('session').countDocuments({ token: 'tok-shared-keep' }), 1);
+  assert.equal(await nativeDb().collection('verification').countDocuments({
+    identifier: 'reset-password:tok-shared-keep',
+  }), 1, 'shared user verification row must survive');
+  assert.ok(await User.findById(eraseSeed.soleAdmin._id), 'super-admin account must never be erased');
+  assert.equal(await nativeDb().collection('verification').countDocuments({
+    identifier: 'reset-password:tok-admin-keep',
+  }), 1, 'super-admin verification row must survive');
+});
+
+test('restore vs permanent erase race: exactly one wins, never a half-erased restore', async () => {
+  const { adminPermanentDeleteDealer, adminRestoreDealer } = await import('../src/modules/admin.service.js');
+  const Notification = (await import('../src/modules/notification.model.js')).default;
+  const business = await Business.create({
+    name: unique('Race LPG'), slug: unique('race-lpg').toLowerCase(), status: 'deleted', deletedAt: new Date(),
+  });
+  await Notification.collection.insertOne({ businessId: business._id, eraseMarker: 'race' });
+
+  const [restore, erase] = await Promise.allSettled([
+    adminRestoreDealer({ businessId: business._id, adminId: adminUser.user._id }),
+    adminPermanentDeleteDealer({ businessId: business._id, adminId: adminUser.user._id }),
+  ]);
+  assert.notEqual(restore.status, erase.status, 'exactly one of restore/erase may succeed');
+  const after = await Business.collection.findOne({ _id: business._id });
+  const markers = await Notification.collection.countDocuments({ businessId: business._id });
+  if (erase.status === 'fulfilled') {
+    assert.equal(after, null, 'erased business must be gone, not restored');
+    assert.equal(markers, 0);
+  } else {
+    assert.equal(after.status, 'active', 'restored business must be fully intact');
+    assert.equal(after.permanentDeleteClaimedAt, undefined);
+    assert.equal(markers, 1, 'restored business keeps its data');
+    // Clean up so later suites see an empty database.
+    await Business.collection.updateOne(
+      { _id: business._id }, { $set: { status: 'deleted', deletedAt: new Date() } },
+    );
+    await adminPermanentDeleteDealer({ businessId: business._id, adminId: adminUser.user._id });
+  }
+});
+
+test('restore vs LARGE permanent erase: never a raw WriteConflict, state stays consistent', async () => {
+  const { adminPermanentDeleteDealer, adminRestoreDealer } = await import('../src/modules/admin.service.js');
+  const Notification = (await import('../src/modules/notification.model.js')).default;
+  const business = await Business.create({
+    name: unique('Big Erase LPG'), slug: unique('big-erase-lpg').toLowerCase(),
+    status: 'deleted', deletedAt: new Date(),
+  });
+  // Enough tenant rows that the erase transaction holds the business
+  // row long enough for restore's guarded update to WriteConflict.
+  const markers = Array.from({ length: 5000 }, () => ({
+    businessId: business._id, eraseMarker: 'big-erase',
+  }));
+  await Notification.collection.insertMany(markers);
+
+  const [restore, erase] = await Promise.allSettled([
+    adminRestoreDealer({ businessId: business._id, adminId: adminUser.user._id }),
+    adminPermanentDeleteDealer({ businessId: business._id, adminId: adminUser.user._id }),
+  ]);
+
+  // The defect: restore leaked raw Mongo 112 (HTTP 500). Now it either
+  // lands first, 404s after the erase commits, or ends in the clean
+  // DEALER_ERASE_IN_PROGRESS 409 after the backoff budget.
+  if (restore.status === 'rejected') {
+    assert.notEqual(restore.reason.code, 112, 'raw WriteConflict must never surface');
+    assert.ok(
+      ['BUSINESS_NOT_FOUND', 'DEALER_ERASE_IN_PROGRESS'].includes(restore.reason.code),
+      `restore must fail cleanly, got code=${restore.reason.code}`,
+    );
+    assert.ok([404, 409].includes(restore.reason.status));
+  }
+  assert.notEqual(restore.status, erase.status, 'exactly one of restore/erase may succeed');
+  const after = await Business.collection.findOne({ _id: business._id });
+  const remaining = await Notification.collection.countDocuments({ businessId: business._id });
+  if (erase.status === 'fulfilled') {
+    assert.equal(after, null, 'erased business must be gone, not restored');
+    assert.equal(remaining, 0);
+  } else {
+    assert.equal(erase.reason.code, 'BUSINESS_NOT_DELETED');
+    assert.equal(after.status, 'active', 'restored business must be fully intact');
+    assert.equal(after.permanentDeleteClaimedAt, undefined);
+    assert.equal(remaining, 5000, 'restored business keeps every row');
+    // Clean up so later suites see an empty database.
+    await Business.collection.updateOne(
+      { _id: business._id }, { $set: { status: 'deleted', deletedAt: new Date() } },
+    );
+    await adminPermanentDeleteDealer({ businessId: business._id, adminId: adminUser.user._id });
+  }
+});

@@ -83,6 +83,9 @@ refillReceiptSchema.pre('bulkWrite', function preventReceiptBulkMutation(operati
 refillReceiptSchema.index({ businessId: 1, idempotencyKey: 1 }, { unique: true });
 refillReceiptSchema.index({ businessId: 1, batchId: 1, receivedAt: 1 });
 refillReceiptSchema.index({ businessId: 1, supplierId: 1, receivedAt: -1 });
+// Phase 2D: dashboard/refills report match businessId + receivedAt
+// window without a supplier, and sort by receivedAt.
+refillReceiptSchema.index({ businessId: 1, receivedAt: -1 });
 
 const RefillReceipt =
   mongoose.models.RefillReceipt || mongoose.model('RefillReceipt', refillReceiptSchema);

@@ -3,8 +3,10 @@
  *
  * Pricing lives in subscription-plans.js (single plan, server-side truth):
  * ৳499/month, 6 months ৳2,695, 12 months ৳4,790 — and the FIRST MONTH IS
- * FREE: creating a business also creates its Subscription in the SAME
- * transaction, status `trial`, one calendar month (Asia/Dhaka).
+ * FREE once per USER (owner policy): a user's first business creates its
+ * Subscription in the SAME transaction, status `trial`, one calendar
+ * month (Asia/Dhaka); later businesses by the same user start unpaid
+ * (`expired`, period already ended) until a payment activates them.
  *
  * Money rules mirror the rest of the backend: integer poisha only,
  * append-only payment rows, tenant context from verified auth (never the
@@ -89,6 +91,29 @@ export const createTrialSubscription = async ({ businessId, session, now = new D
       trialEndsAt,
       currentPeriodStart: now,
       currentPeriodEnd: trialEndsAt,
+    }],
+    { session, ordered: true },
+  );
+  return subscription;
+};
+
+/**
+ * Create the initial subscription for a brand-new business whose owner
+ * has ALREADY used their one free trial: status `expired` with the
+ * period ending at creation, so module routes stay locked (existing
+ * subscription enforcement) while billing/checkout/claims remain open
+ * and a completed payment activates it through the normal flow.
+ * `trialEndsAt` is stamped at creation for history — no trial was given.
+ */
+export const createUnpaidSubscription = async ({ businessId, session, now = new Date() } = {}) => {
+  const tenantId = requireTenant(businessId);
+  const [subscription] = await Subscription.create(
+    [{
+      businessId: tenantId,
+      status: 'expired',
+      trialEndsAt: now,
+      currentPeriodStart: now,
+      currentPeriodEnd: now,
     }],
     { session, ordered: true },
   );

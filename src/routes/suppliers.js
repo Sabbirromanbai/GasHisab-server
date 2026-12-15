@@ -1,7 +1,7 @@
 import express from 'express';
 import { withTenant } from '../auth/middleware.js';
 import { requireObjectId } from '../kernel/index.js';
-import { createSupplier, deactivateSupplier, getSupplier, getSupplierBalanceSummary, getSupplierPayments, getSupplierPurchases, listSuppliers, reconcileSupplierPurchaseBalance, updateSupplier } from '../modules/supplier.service.js';
+import { createSupplier, deactivateSupplier, getSupplier, getSupplierBalanceBatch, getSupplierBalanceSummary, getSupplierPayments, getSupplierPurchases, listSuppliers, reconcileSupplierPurchaseBalance, updateSupplier } from '../modules/supplier.service.js';
 
 /**
  * Tenant-secure Supplier Management Foundation API (/api/suppliers).
@@ -22,6 +22,16 @@ export const createSupplierRouter = (auth) => {
       const result = await listSuppliers({ businessId: req.auth.businessId, status: typeof req.query.status === 'string' ? req.query.status : undefined, search: typeof req.query.search === 'string' ? req.query.search : undefined, page: pageNum(req.query.page, 1), limit: pageNum(req.query.limit, 50) });
       return res.json(result);
     } catch (error) { return next(error); }
+  });
+
+  // Batch balance for a page of suppliers — registered before '/:id' so
+  // the literal path is never captured as a supplier id.
+  // GET /api/suppliers/balance/batch?ids=id1,id2,… (max 200 ids)
+  // -> { balances: [SupplierBalance…] } in input order; each entry is
+  // exactly the GET /:id/balance `balance` payload. Foreign/nonexistent
+  // ids are omitted (tenant isolation); malformed ids or >200 ids are a 400.
+  router.get('/balance/batch', ...tenant, async (req, res, next) => {
+    try { return res.json(await getSupplierBalanceBatch({ businessId: req.auth.businessId, ids: req.query.ids })); } catch (error) { return next(error); }
   });
 
   router.get('/:id', ...tenant, async (req, res, next) => {

@@ -20,7 +20,7 @@ import SupplierPayment from './supplier-payment.model.js';
 import User from './user.model.js';
 import { assertSharedOrOwnedReference } from './catalog.service.js';
 import { NotFoundError, ValidationError } from '../errors.js';
-import { requireObjectId } from '../kernel/index.js';
+import { parseBatchIds, requireObjectId } from '../kernel/index.js';
 
 const MAX = 1000;
 const requireTenant = (businessId) => requireObjectId(businessId, 'business id');
@@ -50,7 +50,9 @@ const requireName = (name) => {
   return name.trim();
 };
 const normMobile = (value) => { if (value === undefined || value === null) return undefined; if (typeof value !== 'string') throw new ValidationError('mobile must be a string.', 'INVALID_STRING'); const t = value.trim(); if (t.length > 32) throw new ValidationError('mobile must be at most 32 characters.', 'STRING_TOO_LONG'); return t === '' ? undefined : t; };
-const pageParams = (page, limit) => { const p = Number.isSafeInteger(page) ? Math.max(1, page) : 1; const l = Number.isSafeInteger(limit) ? Math.min(100, Math.max(1, limit)) : 50; return { page: p, limit: l }; };
+// Limit cap 200: the frontend pages at 50, and 200 keeps one response
+// bounded while still allowing a full batch-balance lookup per page.
+const pageParams = (page, limit) => { const p = Number.isSafeInteger(page) ? Math.max(1, page) : 1; const l = Number.isSafeInteger(limit) ? Math.min(200, Math.max(1, limit)) : 50; return { page: p, limit: l }; };
 
 /** Validate `brandAuthorizations`. `brand` string preserved; `brandId` shared-or-owned. status active/inactive. */
 const validateBrandAuthorizations = async (businessId, brandAuthorizations) => {
@@ -99,8 +101,10 @@ export const listSuppliers = async ({ businessId, status, search, page = 1, limi
   if (status === 'active' || status === 'suspended') filter.status = status;
   if (typeof search === 'string' && search.trim()) { const re = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'); filter.$or = [{ name: re }, { mobile: re }, { 'contact.phone': re }]; }
   const { page: p, limit: l } = pageParams(page, limit);
-  const items = await Supplier.find(filter).sort({ name: 1 }).skip((p - 1) * l).limit(l).session(session ?? null).lean();
-  const total = await Supplier.countDocuments(filter).session(session ?? null);
+  const [items, total] = await Promise.all([
+    Supplier.find(filter).sort({ name: 1 }).skip((p - 1) * l).limit(l).session(session ?? null).lean(),
+    Supplier.countDocuments(filter).session(session ?? null),
+  ]);
   return { suppliers: items, page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
 };
 
@@ -198,6 +202,87 @@ export const getSupplierBalanceSummary = async ({ businessId, supplierId, sessio
     // NOTE: no combined balance; Purchase and Refill remain separate; no auto-repair.
     combined: false,
   };
+};
+
+/**
+ * Batch form of `getSupplierBalanceSummary` for a page of suppliers
+ * (`GET /api/suppliers/balance/batch?ids=id1,id2,…`, max 200 ids).
+ *
+ * Returns `{ balances: [...] }` where every entry has EXACTLY the fields
+ * and calculation of the single-supplier summary: Purchase stream =
+ * posted `Purchase` obligations vs `SupplierPayment(sourceType='purchase',
+ * type='payment')`; Refill stream = append-only
+ * `SupplierPayment(sourceType='refill_batch', type='payment')` counted
+ * only; `totalSupplierPaymentsPoisha` = all `type='payment'` rows across
+ * streams. Streams stay SEPARATE (`combined: false`), never merged.
+ * Entries follow input order; duplicates collapse.
+ *
+ * Tenant isolation: ids that do not belong to this business (or do not
+ * exist) are OMITTED from `balances`, never zero-filled and never an
+ * error, so a foreign id reveals nothing. Malformed ids / >200 ids are
+ * a 400 (`INVALID_IDS` / `TOO_MANY_IDS`, see kernel `parseBatchIds`).
+ *
+ * Query count is bounded regardless of id count: 1 supplier lookup +
+ * 1 Purchase $group aggregation + 1 SupplierPayment $group aggregation
+ * (grouped by supplier + sourceType; the last two run in parallel), vs
+ * 5 queries PER supplier when calling `getSupplierBalanceSummary` in a loop.
+ */
+export const getSupplierBalanceBatch = async ({ businessId, ids, supplierIds, session } = {}) => {
+  const tenantId = requireTenant(businessId);
+  const requested = parseBatchIds(ids ?? supplierIds);
+  const suppliers = await Supplier.find({ _id: { $in: requested }, businessId: tenantId })
+    .select('_id').session(session ?? null).lean();
+  if (suppliers.length === 0) return { balances: [] };
+  const ownedIds = suppliers.map((s) => s._id);
+  const owned = new Set(ownedIds.map(String));
+
+  const purchaseAgg = Purchase.aggregate([
+    { $match: { businessId: tenantId, supplierId: { $in: ownedIds }, status: 'posted' } },
+    { $group: { _id: '$supplierId', obligationsPoisha: { $sum: '$totalAmountPoisha' } } },
+  ]);
+  const paymentAgg = SupplierPayment.aggregate([
+    { $match: { businessId: tenantId, supplierId: { $in: ownedIds }, type: 'payment' } },
+    {
+      $group: {
+        _id: { supplierId: '$supplierId', sourceType: '$sourceType' },
+        paidPoisha: { $sum: '$amountPoisha' },
+        paymentCount: { $sum: 1 },
+      },
+    },
+  ]);
+  if (session) { purchaseAgg.session(session); paymentAgg.session(session); }
+  const [purchaseRows, paymentRows] = await Promise.all([purchaseAgg, paymentAgg]);
+  const obligationsBySupplier = new Map(purchaseRows.map((row) => [String(row._id), row.obligationsPoisha]));
+  const paymentsBySupplier = new Map();
+  for (const row of paymentRows) {
+    const key = String(row._id.supplierId);
+    const entry = paymentsBySupplier.get(key) ?? { totalPoisha: 0, bySource: new Map() };
+    entry.totalPoisha += row.paidPoisha;
+    entry.bySource.set(row._id.sourceType, row);
+    paymentsBySupplier.set(key, entry);
+  }
+
+  const balances = [];
+  for (const id of requested) {
+    const key = String(id);
+    if (!owned.has(key)) continue; // foreign / nonexistent id: omitted (see above)
+    const purchaseObligationsPoisha = obligationsBySupplier.get(key) ?? 0;
+    const payments = paymentsBySupplier.get(key);
+    const purchasePaidPoisha = payments?.bySource.get('purchase')?.paidPoisha ?? 0;
+    const refill = payments?.bySource.get('refill_batch');
+    balances.push({
+      supplierId: id,
+      // Purchase (separate, derived; read-only)
+      purchase: { obligationsPoisha: purchaseObligationsPoisha, paidPoisha: purchasePaidPoisha, outstandingDuePoisha: purchaseObligationsPoisha - purchasePaidPoisha },
+      // Refill (existing supplier-credit/settlement NOT merged; only append-only payments counted here)
+      refill: { paidPoisha: refill?.paidPoisha ?? 0, paymentCount: refill?.paymentCount ?? 0, settlement: 'see refill.service / append-only SupplierPayment; not merged with Purchase' },
+      // raw append-only payment totals (informational; NOT outstanding; NOT combined obligations)
+      totalSupplierPaymentsPoisha: payments?.totalPoisha ?? 0,
+      // NOTE: no combined balance; Purchase and Refill remain separate; no auto-repair.
+      combined: false,
+    });
+  }
+  return { balances };
 };
 
 /**

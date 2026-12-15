@@ -42,6 +42,21 @@ test('toHttpError maps Mongoose validation and cast errors to 400', () => {
   assert.deepEqual(cast, { status: 400, body: { error: 'Invalid request.', code: 'VALIDATION_ERROR' } });
 });
 
+test('toHttpError maps VersionError and WriteConflict races to a clean retryable 409', () => {
+  // Mongoose optimistic-concurrency save() race (e.g. customer edit vs
+  // opening-due payment bumping __v) and Mongo WriteConflict 112
+  // (e.g. restore vs a large permanent-erase transaction).
+  for (const race of [{ name: 'VersionError' }, { code: 112 }]) {
+    assert.deepEqual(toHttpError(race), {
+      status: 409,
+      body: {
+        error: 'This record was updated at the same time. Please try again.',
+        code: 'WRITE_CONFLICT',
+      },
+    });
+  }
+});
+
 test('toHttpError maps duplicate keys to 409 with a slug-specific message', () => {
   const slug = toHttpError({ code: 11000, keyPattern: { slug: 1 } });
   assert.deepEqual(slug, {

@@ -68,6 +68,9 @@ supplierPaymentSchema.index({ businessId: 1, supplierId: 1, createdAt: -1 });
 supplierPaymentSchema.index({ businessId: 1, batchId: 1, createdAt: -1 });
 supplierPaymentSchema.index({ businessId: 1, receiptId: 1, createdAt: -1 });
 supplierPaymentSchema.index({ businessId: 1, sourceType: 1, sourceId: 1, createdAt: -1 });
+// Phase 2D: supplier-stream aggregation matches businessId + type and
+// folds the month-outflow effective-date test into the same pass.
+supplierPaymentSchema.index({ businessId: 1, type: 1, paidAt: -1 });
 
 const SupplierPayment = mongoose.models.SupplierPayment ||
   mongoose.model('SupplierPayment', supplierPaymentSchema);

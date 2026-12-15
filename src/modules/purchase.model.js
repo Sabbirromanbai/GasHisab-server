@@ -55,6 +55,9 @@ purchaseSchema.index({ businessId: 1, idempotencyKey: 1 }, { unique: true });
 purchaseSchema.index({ businessId: 1, supplierId: 1, purchasedAt: -1 });
 purchaseSchema.index({ businessId: 1, paymentStatus: 1 });
 purchaseSchema.index({ businessId: 1, status: 1 });
+// Phase 2D: purchases report filters businessId + posted + purchasedAt
+// window and sorts by purchasedAt; supplier streams match the prefix.
+purchaseSchema.index({ businessId: 1, status: 1, purchasedAt: -1 });
 
 const Purchase = mongoose.models.Purchase || mongoose.model('Purchase', purchaseSchema);
 

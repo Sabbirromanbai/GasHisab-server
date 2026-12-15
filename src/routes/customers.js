@@ -1,7 +1,7 @@
 import express from 'express';
 import { withTenant } from '../auth/middleware.js';
 import { requireObjectId } from '../kernel/index.js';
-import { createCustomer, deactivateCustomer, getCustomer, getCustomerCustody, getCustomerDue, getCustomerPayments, getCustomerSales, listBottlesOut, listCustomers, reconcileCustomerDue, recordOpeningDuePayment, updateCustomer } from '../modules/customer.service.js';
+import { createCustomer, deactivateCustomer, getCustomer, getCustomerCustody, getCustomerDue, getCustomerDueBatch, getCustomerPayments, getCustomerSales, listBottlesOut, listCustomers, reconcileCustomerDue, recordOpeningDuePayment, updateCustomer } from '../modules/customer.service.js';
 
 /**
  * Tenant-secure Customer Management Foundation API (/api/customers).
@@ -35,6 +35,16 @@ export const createCustomerRouter = (auth) => {
   // literal path is never captured as a customer id.
   router.get('/custody/bottles-out', ...tenant, async (req, res, next) => {
     try { return res.json(await listBottlesOut({ businessId: req.auth.businessId })); } catch (error) { return next(error); }
+  });
+
+  // Batch due for a page of customers — registered before '/:id' so the
+  // literal path is never captured as a customer id.
+  // GET /api/customers/due/batch?ids=id1,id2,… (max 200 ids)
+  // -> { dues: [CustomerDue…] } in input order; each entry is exactly the
+  // GET /:id/due payload. Foreign/nonexistent ids are omitted (tenant
+  // isolation); malformed ids or >200 ids are a 400.
+  router.get('/due/batch', ...tenant, async (req, res, next) => {
+    try { return res.json(await getCustomerDueBatch({ businessId: req.auth.businessId, ids: req.query.ids })); } catch (error) { return next(error); }
   });
 
   router.get('/:id', ...tenant, async (req, res, next) => {

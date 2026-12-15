@@ -18,8 +18,11 @@
  * 3. Daily report — one notification per business per Asia/Dhaka day
  *    (dedupeKey "daily_report:<yyyy-mm-dd>"): today's sale total, cash
  *    collected, new due, expense total and estimated profit. Sale totals
- *    reuse report.service `getDashboard`; estimated profit is the sale
- *    margin (unitPrice − product purchasePrice) minus today's expenses.
+ *    use the same definitions as report.service (non-cancelled Sale rows
+ *    in the Dhaka day) but are aggregated for that day only (Phase 2D —
+ *    the scheduler no longer builds a full dashboard per tenant);
+ *    estimated profit is the sale margin (unitPrice − product
+ *    purchasePrice) minus today's expenses.
  * 4. Monthly report — one notification per business per Asia/Dhaka month
  *    (dedupeKey "monthly_report:<yyyy-mm>"), generated for the PREVIOUS
  *    month by default: that month's sale total, cash collected, new due,
@@ -29,6 +32,7 @@
  *    to divide by). Month totals are computed directly over the Dhaka
  *    month range from report.service `dhakaMonthRange`.
  */
+import { randomUUID } from 'node:crypto';
 import Business from './business.model.js';
 import Customer from './customer.model.js';
 import Expense from './expense.model.js';
@@ -36,7 +40,8 @@ import Notification from './notification.model.js';
 import Product from './product.model.js';
 import Sale from './sale.model.js';
 import Stock from './stock.model.js';
-import { DHAKA_OFFSET_MS, dhakaDayRange, dhakaMonthRange, getDashboard, sumPoisha } from './report.service.js';
+import { DHAKA_OFFSET_MS, dhakaDayRange, dhakaMonthRange, sumPoisha } from './report.service.js';
+import SchedulerLease from './scheduler-lease.model.js';
 import { requireObjectId } from '../kernel/index.js';
 import { productLabel } from './product-label.js';
 import { openingDueByCustomer } from './opening-due.js';
@@ -53,15 +58,6 @@ const requireTenant = (businessId) => requireObjectId(businessId, 'business id')
 const tenantIdOf = (business) => requireTenant(
   business && typeof business === 'object' ? (business._id ?? business.id ?? business) : business,
 );
-
-/** True when a notification with this dedupe key was created inside the cooldown window. */
-const recentlyNotified = async (tenantId, dedupeKey, now, windowMs = COOLDOWN_MS) => {
-  const since = new Date(now.getTime() - windowMs);
-  const existing = await Notification.findOne({
-    businessId: tenantId, dedupeKey, createdAt: { $gte: since },
-  }).select('_id').lean();
-  return Boolean(existing);
-};
 
 const createNotification = ({ tenantId, type, level, title, body, data, dedupeKey }) => Notification.create({
   businessId: tenantId, type, level, title, body, data, dedupeKey,
@@ -139,6 +135,13 @@ export const buildDueWaLink = ({ phone, customerName, duePoisha }) => {
 export const checkLowStock = async (business, { threshold = LOW_STOCK_THRESHOLD, now = new Date() } = {}) => {
   const tenantId = tenantIdOf(business);
   const stocks = await Stock.find({ businessId: tenantId }).lean();
+  // One batched product lookup for the whole tenant (was one query per
+  // stock row). Stock rows are bounded by catalog size, not history.
+  const products = stocks.length
+    ? await Product.find({ businessId: tenantId, _id: { $in: [...new Set(stocks.map((stock) => String(stock.productId)))] } })
+      .select('kind brand cylinderSizeKg nameEn nameBn').lean()
+    : [];
+  const productById = new Map(products.map((product) => [String(product._id), product]));
   let created = 0;
   for (const stock of stocks) {
     // Sellable = refilled full cylinders + brand-new cylinders; accessories
@@ -147,8 +150,7 @@ export const checkLowStock = async (business, { threshold = LOW_STOCK_THRESHOLD,
     const fullQty = stock.fullQty ?? 0;
     const newQty = stock.newQty ?? 0;
     const accessoryQty = stock.accessoryQty ?? 0;
-    const product = await Product.findOne({ _id: stock.productId, businessId: tenantId })
-      .select('kind brand cylinderSizeKg nameEn nameBn').lean();
+    const product = productById.get(String(stock.productId));
     if (!product || product.kind === 'service') continue; // services hold no stock
     const totalQty = product.kind === 'accessory' ? accessoryQty : fullQty + newQty;
     if (totalQty >= threshold) continue;
@@ -197,14 +199,41 @@ export const checkLowStock = async (business, { threshold = LOW_STOCK_THRESHOLD,
 export const checkDueReminders = async (business, { now = new Date() } = {}) => {
   const tenantId = tenantIdOf(business);
   // Outstanding due per customer: sum of Sale.dueAmount over non-cancelled
-  // sales (same definition as report.service). Age = oldest due sale's date.
-  const sales = await Sale.find({
-    businessId: tenantId, status: { $ne: 'cancelled' }, dueAmount: { $gt: 0 }, customerId: { $exists: true, $ne: null },
-  }).select('customerId dueAmount saleDate createdAt').lean();
+  // sales (same definition as report.service), aggregated in Mongo so rows
+  // returned are bounded by customer count. Age = oldest due sale's
+  // effective date (saleDate ?? createdAt); a sale with neither date
+  // contributes its due but not an age (the far-future sentinel is ignored
+  // by $min whenever a real date exists, and read back as "no date").
+  const NO_DATE = new Date(8640000000000000);
+  const [saleGroups, openingDues] = await Promise.all([
+    Sale.aggregate([
+      {
+        $match: {
+          businessId: tenantId, status: { $ne: 'cancelled' },
+          dueAmount: { $gt: 0 }, customerId: { $exists: true, $ne: null },
+        },
+      },
+      {
+        $group: {
+          _id: '$customerId',
+          duePoisha: { $sum: '$dueAmount' },
+          oldest: {
+            $min: {
+              $let: {
+                vars: { effective: { $ifNull: ['$saleDate', '$createdAt'] } },
+                in: { $ifNull: ['$$effective', NO_DATE] },
+              },
+            },
+          },
+          invalid: { $sum: { $cond: [{ $isNumber: '$dueAmount' }, 0, 1] } },
+        },
+      },
+    ]),
+    openingDueByCustomer(tenantId),
+  ]);
 
   const byCustomer = new Map();
   // Opening due (আগের বাকি) is due too; its age counts from customer creation.
-  const openingDues = await openingDueByCustomer(tenantId);
   for (const [key, opening] of openingDues) {
     byCustomer.set(key, {
       customerId: opening.customer._id,
@@ -212,27 +241,46 @@ export const checkDueReminders = async (business, { now = new Date() } = {}) => 
       oldest: opening.customer.createdAt ?? null,
     });
   }
-  for (const sale of sales) {
-    const key = String(sale.customerId);
-    const entry = byCustomer.get(key) ?? { customerId: sale.customerId, duePoisha: 0, oldest: null };
-    entry.duePoisha += sale.dueAmount;
-    const when = sale.saleDate ?? sale.createdAt;
-    if (when && (!entry.oldest || when < entry.oldest)) entry.oldest = when;
+  for (const group of saleGroups) {
+    if (group.invalid || !Number.isSafeInteger(group.duePoisha)) {
+      throw new Error('Money values must be safe integers (poisha).');
+    }
+    const key = String(group._id);
+    const entry = byCustomer.get(key) ?? { customerId: group._id, duePoisha: 0, oldest: null };
+    entry.duePoisha += group.duePoisha;
+    if (!Number.isSafeInteger(entry.duePoisha)) throw new Error('Money total exceeds the safe integer poisha range.');
+    const oldest = group.oldest && group.oldest.getTime() < NO_DATE.getTime() ? group.oldest : null;
+    if (oldest && (!entry.oldest || oldest < entry.oldest)) entry.oldest = oldest;
     byCustomer.set(key, entry);
   }
 
-  let created = 0;
+  const eligible = [];
   for (const entry of byCustomer.values()) {
     if (entry.duePoisha <= 0 || !entry.oldest) continue;
     const ageDays = Math.floor((now.getTime() - new Date(entry.oldest).getTime()) / DAY_MS);
     if (ageDays < DUE_WARNING_DAYS) continue;
-    const level = ageDays >= DUE_URGENT_DAYS ? 'urgent' : 'warning';
+    eligible.push({ ...entry, ageDays, level: ageDays >= DUE_URGENT_DAYS ? 'urgent' : 'warning' });
+  }
+  if (!eligible.length) return 0;
 
+  // Batched cooldown + customer lookups (was two queries per customer).
+  const [recent, customers] = await Promise.all([
+    Notification.find({
+      businessId: tenantId,
+      dedupeKey: { $in: eligible.map((entry) => `due_reminder:${entry.customerId}`) },
+      createdAt: { $gte: new Date(now.getTime() - COOLDOWN_MS) },
+    }).select('dedupeKey').lean(),
+    Customer.find({ businessId: tenantId, _id: { $in: eligible.map((entry) => entry.customerId) } })
+      .select('name phone mobile').lean(),
+  ]);
+  const recentlyNotifiedKeys = new Set(recent.map((note) => note.dedupeKey));
+  const customerById = new Map(customers.map((customer) => [String(customer._id), customer]));
+
+  let created = 0;
+  for (const entry of eligible) {
     const dedupeKey = `due_reminder:${entry.customerId}`;
-    if (await recentlyNotified(tenantId, dedupeKey, now)) continue;
-
-    const customer = await Customer.findOne({ _id: entry.customerId, businessId: tenantId })
-      .select('name phone mobile').lean();
+    if (recentlyNotifiedKeys.has(dedupeKey)) continue;
+    const customer = customerById.get(String(entry.customerId));
     if (!customer) continue;
     const phone = customer.mobile ?? customer.phone ?? null;
     const waLink = buildDueWaLink({ phone, customerName: customer.name, duePoisha: entry.duePoisha });
@@ -240,16 +288,16 @@ export const checkDueReminders = async (business, { now = new Date() } = {}) => 
     await createNotification({
       tenantId,
       type: 'due_reminder',
-      level,
+      level: entry.level,
       title: `Due reminder: ${customer.name}`,
-      body: `${customer.name} এর কাছে ${formatTaka(entry.duePoisha)} টাকা বাকি ${ageDays} দিন ধরে। WhatsApp এ reminder পাঠান।`,
+      body: `${customer.name} এর কাছে ${formatTaka(entry.duePoisha)} টাকা বাকি ${entry.ageDays} দিন ধরে। WhatsApp এ reminder পাঠান।`,
       data: {
         customerId: String(entry.customerId),
         customerName: customer.name,
         phone,
         waLink,
         duePoisha: entry.duePoisha,
-        ageDays,
+        ageDays: entry.ageDays,
         oldestDueDate: entry.oldest,
       },
       dedupeKey,
@@ -257,6 +305,97 @@ export const checkDueReminders = async (business, { now = new Date() } = {}) => 
     created += 1;
   }
   return created;
+};
+
+
+/** Aggregated sale totals + margin inputs for one Dhaka range (Phase 2D).
+ *  Definitions match report.service: non-cancelled Sale rows whose
+ *  saleDate is in [start, end). Items are grouped by product in Mongo, so
+ *  rows returned are bounded by distinct products sold; margin is then
+ *  finished in Node with the exact old rule — a product whose
+ *  purchasePrice is not a safe integer contributes no margin. */
+const aggregateSalesRange = async (tenantId, range) => {
+  const [facet] = await Sale.aggregate([
+    { $match: { businessId: tenantId, status: { $ne: 'cancelled' }, saleDate: { $gte: range.start, $lt: range.end } } },
+    {
+      $facet: {
+        docs: [{
+          $group: {
+            _id: null, count: { $sum: 1 },
+            total: { $sum: '$total' }, paid: { $sum: '$paidAmount' }, due: { $sum: '$dueAmount' },
+            invalid: {
+              $sum: { $cond: [{ $and: [{ $isNumber: '$total' }, { $isNumber: '$paidAmount' }, { $isNumber: '$dueAmount' }] }, 0, 1] },
+            },
+          },
+        }],
+        byProduct: [
+          { $unwind: '$items' },
+          {
+            $group: {
+              _id: '$items.productId',
+              quantity: { $sum: '$items.quantity' },
+              revenuePoisha: { $sum: { $multiply: ['$items.unitPrice', '$items.quantity'] } },
+              cylinderQuantity: { $sum: { $cond: [{ $ne: ['$items.kind', 'accessory'] }, '$items.quantity', 0] } },
+              accessoryQuantity: { $sum: { $cond: [{ $eq: ['$items.kind', 'accessory'] }, '$items.quantity', 0] } },
+              invalid: {
+                $sum: { $cond: [{ $and: [{ $isNumber: '$items.quantity' }, { $isNumber: '$items.unitPrice' }] }, 0, 1] },
+              },
+            },
+          },
+        ],
+      },
+    },
+  ]);
+  const docs = facet?.docs[0] ?? { count: 0, total: 0, paid: 0, due: 0 };
+  const byProduct = facet?.byProduct ?? [];
+  if (docs.invalid || byProduct.some((row) => row.invalid)) {
+    throw new Error('Money values must be safe integers (poisha).');
+  }
+  const products = byProduct.length
+    ? await Product.find({ businessId: tenantId, _id: { $in: byProduct.map((row) => row._id) } })
+      .select('purchasePrice').lean()
+    : [];
+  const costByProduct = new Map(products.map((product) => [String(product._id), product.purchasePrice]));
+  let marginPoisha = 0;
+  for (const row of byProduct) {
+    const cost = costByProduct.get(String(row._id));
+    if (Number.isSafeInteger(cost)) {
+      // (unitPrice − cost) × quantity per line, summed: identical algebra.
+      marginPoisha += row.revenuePoisha - cost * row.quantity;
+      if (!Number.isSafeInteger(marginPoisha)) throw new Error('Money total exceeds the safe integer poisha range.');
+    }
+  }
+  const totals = {
+    salesCount: docs.count,
+    saleTotalPoisha: docs.total,
+    cashCollectedPoisha: docs.paid,
+    newDuePoisha: docs.due,
+    marginPoisha,
+    totalQuantitySold: sumPoisha(byProduct.map((row) => row.quantity)),
+    cylinderQuantitySold: sumPoisha(byProduct.map((row) => row.cylinderQuantity)),
+    accessoryQuantitySold: sumPoisha(byProduct.map((row) => row.accessoryQuantity)),
+  };
+  for (const value of [totals.saleTotalPoisha, totals.cashCollectedPoisha, totals.newDuePoisha]) {
+    if (!Number.isSafeInteger(value)) throw new Error('Money total exceeds the safe integer poisha range.');
+  }
+  return totals;
+};
+
+/** Posted-expense total for one Dhaka range, aggregated in Mongo. */
+const aggregateExpenseTotal = async (tenantId, range) => {
+  const [row] = await Expense.aggregate([
+    { $match: { businessId: tenantId, status: 'posted', expenseDate: { $gte: range.start, $lt: range.end } } },
+    {
+      $group: {
+        _id: null, total: { $sum: '$amountPoisha' },
+        invalid: { $sum: { $cond: [{ $isNumber: '$amountPoisha' }, 0, 1] } },
+      },
+    },
+  ]);
+  if (row?.invalid || !Number.isSafeInteger(row?.total ?? 0)) {
+    throw new Error('Money values must be safe integers (poisha).');
+  }
+  return row?.total ?? 0;
 };
 
 // ---------- Rule 3: daily report ----------
@@ -278,38 +417,23 @@ export const generateDailyReport = async (business, date = new Date()) => {
   if (existing) return 0;
 
   const day = dhakaDayRange(instant);
-  // Reuse report.service for today's sale totals (non-cancelled, Dhaka day).
-  const dashboard = await getDashboard({ businessId: tenantId, now: instant });
-  const todaySales = await Sale.find({
-    businessId: tenantId, status: { $ne: 'cancelled' }, saleDate: { $gte: day.start, $lt: day.end },
-  }).select('items').lean();
-  const todayExpenses = await Expense.find({
-    businessId: tenantId, status: 'posted', expenseDate: { $gte: day.start, $lt: day.end },
-  }).select('amountPoisha').lean();
-
-  // Estimated profit: sale margin per line (price − purchase cost) − expenses.
-  const productIds = [...new Set(todaySales.flatMap((s) => s.items.map((i) => String(i.productId))))];
-  const products = productIds.length
-    ? await Product.find({ businessId: tenantId, _id: { $in: productIds } }).select('purchasePrice').lean()
-    : [];
-  const costByProduct = new Map(products.map((p) => [String(p._id), p.purchasePrice]));
-  let marginPoisha = 0;
-  for (const sale of todaySales) {
-    for (const item of sale.items) {
-      const cost = costByProduct.get(String(item.productId));
-      if (Number.isSafeInteger(cost)) marginPoisha += (item.unitPrice - cost) * item.quantity;
-    }
-  }
-  const expenseTotalPoisha = sumPoisha(todayExpenses.map((e) => e.amountPoisha));
+  // Bounded day aggregation (same sale definitions as report.service).
+  const [sales, expenseTotalPoisha] = await Promise.all([
+    aggregateSalesRange(tenantId, day),
+    aggregateExpenseTotal(tenantId, day),
+  ]);
   const summary = {
     date: dateKey,
-    salesCount: dashboard.today.sales.count,
-    saleTotalPoisha: dashboard.today.sales.totalPoisha,
-    cashCollectedPoisha: dashboard.today.sales.paidPoisha,
-    newDuePoisha: dashboard.today.sales.duePoisha,
+    salesCount: sales.salesCount,
+    saleTotalPoisha: sales.saleTotalPoisha,
+    cashCollectedPoisha: sales.cashCollectedPoisha,
+    newDuePoisha: sales.newDuePoisha,
     expenseTotalPoisha,
-    estimatedProfitPoisha: marginPoisha - expenseTotalPoisha,
+    estimatedProfitPoisha: sales.marginPoisha - expenseTotalPoisha,
   };
+  if (!Number.isSafeInteger(summary.estimatedProfitPoisha)) {
+    throw new Error('Money total exceeds the safe integer poisha range.');
+  }
 
   await createNotification({
     tenantId,
@@ -329,41 +453,28 @@ const dhakaMonthKey = (monthStart) => new Date(monthStart.getTime() + DHAKA_OFFS
 
 /** Aggregate one Dhaka month range for a tenant: sale totals straight off
  *  the Sale rows (non-cancelled, same definitions as report.service),
- *  posted expenses, and the daily report's margin method for profit. */
+ *  posted expenses, and the daily report's margin method for profit.
+ *  Phase 2D: aggregated in Mongo; no month of rows is fetched into Node. */
 const aggregateMonth = async (tenantId, range) => {
-  const [sales, expenses] = await Promise.all([
-    Sale.find({
-      businessId: tenantId, status: { $ne: 'cancelled' }, saleDate: { $gte: range.start, $lt: range.end },
-    }).select('total paidAmount dueAmount items').lean(),
-    Expense.find({
-      businessId: tenantId, status: 'posted', expenseDate: { $gte: range.start, $lt: range.end },
-    }).select('amountPoisha').lean(),
+  const [sales, expenseTotalPoisha] = await Promise.all([
+    aggregateSalesRange(tenantId, range),
+    aggregateExpenseTotal(tenantId, range),
   ]);
-
-  const productIds = [...new Set(sales.flatMap((s) => s.items.map((i) => String(i.productId))))];
-  const products = productIds.length
-    ? await Product.find({ businessId: tenantId, _id: { $in: productIds } }).select('purchasePrice').lean()
-    : [];
-  const costByProduct = new Map(products.map((p) => [String(p._id), p.purchasePrice]));
-  let marginPoisha = 0;
-  for (const sale of sales) {
-    for (const item of sale.items) {
-      const cost = costByProduct.get(String(item.productId));
-      if (Number.isSafeInteger(cost)) marginPoisha += (item.unitPrice - cost) * item.quantity;
-    }
+  const estimatedProfitPoisha = sales.marginPoisha - expenseTotalPoisha;
+  if (!Number.isSafeInteger(estimatedProfitPoisha)) {
+    throw new Error('Money total exceeds the safe integer poisha range.');
   }
-  const expenseTotalPoisha = sumPoisha(expenses.map((e) => e.amountPoisha));
   return {
-    salesCount: sales.length,
-    saleTotalPoisha: sumPoisha(sales.map((s) => s.total)),
-    cashCollectedPoisha: sumPoisha(sales.map((s) => s.paidAmount)),
-    newDuePoisha: sumPoisha(sales.map((s) => s.dueAmount)),
+    salesCount: sales.salesCount,
+    saleTotalPoisha: sales.saleTotalPoisha,
+    cashCollectedPoisha: sales.cashCollectedPoisha,
+    newDuePoisha: sales.newDuePoisha,
     expenseTotalPoisha,
-    estimatedProfitPoisha: marginPoisha - expenseTotalPoisha,
-    totalQuantitySold: sumPoisha(sales.flatMap((s) => s.items.map((i) => i.quantity))),
+    estimatedProfitPoisha,
+    totalQuantitySold: sales.totalQuantitySold,
     // Accessories are not cylinders — keep the counts separate.
-    cylinderQuantitySold: sumPoisha(sales.flatMap((s) => s.items.filter((i) => i.kind !== 'accessory').map((i) => i.quantity))),
-    accessoryQuantitySold: sumPoisha(sales.flatMap((s) => s.items.filter((i) => i.kind === 'accessory').map((i) => i.quantity))),
+    cylinderQuantitySold: sales.cylinderQuantitySold,
+    accessoryQuantitySold: sales.accessoryQuantitySold,
   };
 };
 
@@ -442,24 +553,126 @@ export const runAutomationsForBusiness = async (business, { now = new Date(), in
   };
 };
 
-/** Scheduler entry point: every active business, one by one. A failure in
- *  one business is logged and never stops the others or the server. */
-export const runAllAutomations = async ({ now = new Date() } = {}) => {
-  const businesses = await Business.find({ status: 'active' }).select('_id').lean();
-  const totals = { businesses: businesses.length, lowStock: 0, dueReminders: 0, dailyReport: 0, monthlyReport: 0, total: 0 };
-  for (const business of businesses) {
-    try {
-      const result = await runAutomationsForBusiness(business, { now });
-      totals.lowStock += result.lowStock;
-      totals.dueReminders += result.dueReminders;
-      totals.dailyReport += result.dailyReport;
-      totals.monthlyReport += result.monthlyReport;
-      totals.total += result.total;
-    } catch {
-      console.error('Automation run failed for one business.');
-    }
+// ---------- scheduler overlap prevention (Phase 2D) ----------
+//
+// Two layers, both "skip, never queue" — the hourly tick is idempotent
+// (24h cooldowns + exact dedupe keys), so a skipped tick loses nothing
+// and queueing would only pile up stale work:
+// 1. In-process guard: a second runAllAutomations() in this process
+//    returns immediately with { skipped: true, reason: 'already_running' }.
+// 2. DB lease (SchedulerLease): across instances, one atomic claim wins;
+//    the loser returns { skipped: true, reason: 'lease_held' }. The
+//    holder renews on a heartbeat and releases in `finally`; if it
+//    crashes, the lease expires and the next tick claims it. If renewal
+//    finds the lease was taken over, the run stops before the next
+//    tenant instead of overlapping the new holder.
+
+export const SCHEDULER_LEASE_KEY = 'automation';
+// The tick runs hourly; a 55-minute lease renewed every third of its
+// life leaves ample margin while freeing a crashed holder within the hour.
+export const SCHEDULER_LEASE_MS = 55 * 60 * 1000;
+
+let automationRunInProcess = false;
+
+/** Atomically claim the lease. Returns the owner token, or null when a
+ *  live lease is held by someone else. Exported for tests/ops checks. */
+export const acquireSchedulerLease = async ({ leaseKey = SCHEDULER_LEASE_KEY, leaseMs = SCHEDULER_LEASE_MS, owner = randomUUID() } = {}) => {
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + leaseMs);
+  // Claim an existing expired (or already ours) lease atomically: exactly
+  // one racer's filter still matches after the winner extends expiry.
+  const claimed = await SchedulerLease.findOneAndUpdate(
+    { _id: leaseKey, $or: [{ expiresAt: { $lte: now } }, { owner }] },
+    { $set: { owner, acquiredAt: now, expiresAt } },
+    { returnDocument: 'after' },
+  ).lean();
+  if (claimed) return owner;
+  try {
+    await SchedulerLease.create({ _id: leaseKey, owner, acquiredAt: now, expiresAt });
+    return owner;
+  } catch (error) {
+    // Duplicate key: another instance created/claimed it first.
+    if (error?.code === 11000) return null;
+    throw error;
   }
-  return totals;
+};
+
+/** Release only our own lease; a taken-over lease is left untouched. */
+export const releaseSchedulerLease = async ({ leaseKey = SCHEDULER_LEASE_KEY, owner } = {}) => {
+  if (!owner) return false;
+  const result = await SchedulerLease.deleteOne({ _id: leaseKey, owner });
+  return (result.deletedCount ?? 0) > 0;
+};
+
+/**
+ * Scheduler entry point: every active business, one by one. A failure in
+ * one business is logged, collected in `failures`, and never stops the
+ * others or the server. Overlapping runs are skipped (see above).
+ * `runner`/`leaseKey`/`leaseMs` are internal seams for tests; production
+ * callers pass only `now`.
+ */
+export const runAllAutomations = async ({
+  now = new Date(),
+  leaseKey = SCHEDULER_LEASE_KEY,
+  leaseMs = SCHEDULER_LEASE_MS,
+  runner = runAutomationsForBusiness,
+} = {}) => {
+  const totals = {
+    businesses: 0, lowStock: 0, dueReminders: 0, dailyReport: 0, monthlyReport: 0,
+    total: 0, skipped: false, reason: null, failures: [],
+  };
+  if (automationRunInProcess) return { ...totals, skipped: true, reason: 'already_running' };
+  automationRunInProcess = true;
+  const effectiveLeaseMs = Number.isSafeInteger(leaseMs) && leaseMs >= 1000 ? leaseMs : SCHEDULER_LEASE_MS;
+  let owner = null;
+  let heartbeat = null;
+  let leaseLost = false;
+  try {
+    owner = await acquireSchedulerLease({ leaseKey, leaseMs: effectiveLeaseMs });
+    if (!owner) return { ...totals, skipped: true, reason: 'lease_held' };
+
+    heartbeat = setInterval(async () => {
+      try {
+        const renewed = await SchedulerLease.updateOne(
+          { _id: leaseKey, owner },
+          { $set: { expiresAt: new Date(Date.now() + effectiveLeaseMs) } },
+        );
+        if ((renewed.matchedCount ?? 0) === 0) leaseLost = true;
+      } catch {
+        // A failed renewal is retried on the next heartbeat; expiry is
+        // the backstop, and leaseLost stops us before another tenant.
+      }
+    }, Math.max(250, Math.floor(effectiveLeaseMs / 3)));
+    heartbeat.unref?.();
+
+    const businesses = await Business.find({ status: 'active' }).select('_id').lean();
+    totals.businesses = businesses.length;
+    for (const business of businesses) {
+      if (leaseLost) {
+        totals.skipped = true;
+        totals.reason = 'lease_lost';
+        console.error('Automation run stopped: scheduler lease was taken over.');
+        break;
+      }
+      try {
+        const result = await runner(business, { now });
+        totals.lowStock += result.lowStock;
+        totals.dueReminders += result.dueReminders;
+        totals.dailyReport += result.dailyReport;
+        totals.monthlyReport += result.monthlyReport;
+        totals.total += result.total;
+      } catch (error) {
+        // Tenant failure isolation: log/collect and continue with the rest.
+        totals.failures.push({ businessId: String(business._id), errorName: error?.name ?? 'Error' });
+        console.error(`Automation run failed for business ${business._id} (${error?.name ?? 'Error'}).`);
+      }
+    }
+    return totals;
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
+    if (owner) await releaseSchedulerLease({ leaseKey, owner }).catch(() => {});
+    automationRunInProcess = false;
+  }
 };
 
 // ---------- notification reads (used by the route) ----------

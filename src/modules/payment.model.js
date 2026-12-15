@@ -93,6 +93,10 @@ paymentSchema.index({ businessId: 1, saleId: 1, createdAt: 1 });
 // Partial unique on idempotency; historical rows without a key unaffected. Append-only.
 paymentSchema.index({ businessId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $exists: true, $type: 'string' } } });
 paymentSchema.index({ businessId: 1, customerId: 1, createdAt: -1 });
+// Phase 2D: dashboard month income matches businessId + effective date;
+// the paidAt branch of that $or uses this index (createdAt branch uses
+// the customer/sale indexes' businessId prefix + residual filter).
+paymentSchema.index({ businessId: 1, paidAt: -1 });
 
 const Payment = mongoose.models.Payment || mongoose.model('Payment', paymentSchema);
 

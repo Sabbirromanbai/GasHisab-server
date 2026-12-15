@@ -190,6 +190,9 @@ saleSchema.index({ businessId: 1, invoiceNumber: 1 }, { unique: true });
 saleSchema.index({ businessId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $exists: true, $type: 'string' } } });
 saleSchema.index({ businessId: 1, customerId: 1, createdAt: -1 });
 saleSchema.index({ businessId: 1, status: 1, createdAt: -1 });
+// Phase 2D: dashboard/report/automation sale windows filter businessId +
+// status ($ne cancelled) + saleDate range and sort by saleDate.
+saleSchema.index({ businessId: 1, status: 1, saleDate: -1 });
 
 const Sale = mongoose.models.Sale || mongoose.model('Sale', saleSchema);
 

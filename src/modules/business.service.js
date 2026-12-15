@@ -1,7 +1,7 @@
 import Business from './business.model.js';
 import BusinessMember from './business-member.model.js';
 import User from './user.model.js';
-import { createTrialSubscription } from './subscription.service.js';
+import { createTrialSubscription, createUnpaidSubscription } from './subscription.service.js';
 import {
   AuthenticationError,
   ConflictError,
@@ -106,12 +106,36 @@ export const createBusiness = async ({ name, slug, contact, address, createdBy }
   const creatorId = requireObjectId(createdBy, 'user id');
 
   return inTransaction(async (session) => {
-    // Verify creator is an active user.
-    const user = await User.findOne({ _id: creatorId, status: 'active' })
-      .select('_id')
-      .session(session)
-      .lean();
-    if (!user) throw new AuthenticationError();
+    // Verify creator is an active user. This is a WRITE on the creator's
+    // User document, not just a read: resetStaffPassword writes the same
+    // document, so a staff member creating their own business at the
+    // exact moment their employer resets their (global) password cannot
+    // slip past that reset's "no other membership" check — one
+    // transaction write-conflicts, retries on a fresh snapshot, and the
+    // retried reset sees this new owner membership and is blocked.
+    const touched = await User.updateOne(
+      { _id: creatorId, status: 'active' },
+      { $set: { updatedAt: new Date() } },
+      { session },
+    );
+    if (touched.matchedCount !== 1) throw new AuthenticationError();
+
+    // One free trial per USER (owner policy): eligible only when this
+    // user has never claimed it AND owns no other business yet. The
+    // owner-membership check covers pre-policy users (no claim stamp,
+    // but their existing business already had its free month — existing
+    // trials are never touched). Staff/admin memberships do NOT count:
+    // a staff member creating their first own business still gets the
+    // trial. Concurrency: every create writes this same User document
+    // above, so parallel creates write-conflict and retry on a fresh
+    // snapshot that sees the winner's owner membership / claim stamp —
+    // both can never receive a trial.
+    const creator = await User.findById(creatorId).select('freeTrialClaimedAt').session(session).lean();
+    const priorOwnerMemberships = await BusinessMember.countDocuments({
+      userId: creatorId,
+      role: 'owner',
+    }).session(session);
+    const trialEligible = !creator?.freeTrialClaimedAt && priorOwnerMemberships === 0;
 
     // Create business.
     const [business] = await Business.create(
@@ -140,13 +164,27 @@ export const createBusiness = async ({ name, slug, contact, address, createdBy }
       { session, ordered: true },
     );
 
-    // Every new business starts with its FIRST MONTH FREE: create the
-    // subscription trial in the SAME transaction, so a business can never
-    // exist without its billing row (or roll back leaving one behind).
-    // The creation response shape is unchanged.
-    await createTrialSubscription({ businessId: business._id, session, now: business.createdAt ?? new Date() });
+    // Billing row in the SAME transaction, so a business can never exist
+    // without one (or roll back leaving one behind). First business per
+    // user: free-first-month trial + atomic claim stamp on the user.
+    // Later businesses: unpaid (`expired`) until payment activates them.
+    const now = business.createdAt ?? new Date();
+    let trialGranted = false;
+    if (trialEligible) {
+      const claim = await User.updateOne(
+        { _id: creatorId, freeTrialClaimedAt: { $exists: false } },
+        { $set: { freeTrialClaimedAt: now, freeTrialBusinessId: business._id } },
+        { session },
+      );
+      trialGranted = claim.matchedCount === 1;
+    }
+    if (trialGranted) {
+      await createTrialSubscription({ businessId: business._id, session, now });
+    } else {
+      await createUnpaidSubscription({ businessId: business._id, session, now });
+    }
 
-    return business;
+    return { business, trialGranted };
   });
 };
 

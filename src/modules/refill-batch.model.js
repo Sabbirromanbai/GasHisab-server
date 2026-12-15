@@ -107,6 +107,8 @@ const refillBatchSchema = new mongoose.Schema(
 
 refillBatchSchema.index({ businessId: 1, dispatchNumber: 1 }, { unique: true });
 refillBatchSchema.index({ businessId: 1, supplierId: 1, status: 1, dispatchedAt: -1 });
+// Phase 2D: dashboard matches businessId + dispatchedAt day window.
+refillBatchSchema.index({ businessId: 1, dispatchedAt: -1 });
 
 const RefillBatch = mongoose.models.RefillBatch || mongoose.model('RefillBatch', refillBatchSchema);
 

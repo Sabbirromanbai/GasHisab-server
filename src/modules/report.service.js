@@ -143,16 +143,21 @@ export const sumPoisha = (values) => {
   return total;
 };
 
+// Limit cap 200: the frontend pages at 50; totals still span the full
+// report window, only the returned `items` page is bounded by the limit.
 const pageParams = (page, limit) => {
   const p = Number.isSafeInteger(page) ? Math.max(1, page) : 1;
-  const l = Number.isSafeInteger(limit) ? Math.min(100, Math.max(1, limit)) : 50;
+  const l = Number.isSafeInteger(limit) ? Math.min(200, Math.max(1, limit)) : 50;
   return { page: p, limit: l };
 };
 const paginate = (items, page, limit) => items.slice((page - 1) * limit, page * limit);
 const pageMeta = (total, page, limit) => ({ page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) });
-const effectiveDate = (row) => row.paidAt ?? row.createdAt;
 
-/** id(string) -> display name for customers/suppliers, tenant-scoped. */
+/**
+ * id(string) -> row for customers/suppliers, tenant-scoped. Callers pass
+ * only the ids on the returned page, so the $in lookup stays bounded by
+ * the page limit (totals are computed from the full row set separately).
+ */
 const nameById = async (Model, tenantId, ids, session) => {
   const unique = [...new Set(ids.filter(Boolean).map(String))];
   if (unique.length === 0) return new Map();
@@ -161,35 +166,158 @@ const nameById = async (Model, tenantId, ids, session) => {
   return new Map(rows.map((row) => [String(row._id), row]));
 };
 
-/** Cylinder vs accessory quantity over sale/purchase line items. */
-const splitQuantities = (rows) => ({
-  cylinderQuantity: sumPoisha(rows.flatMap((r) => r.items.filter((i) => i.kind !== 'accessory').map((i) => i.quantity))),
-  accessoryQuantity: sumPoisha(rows.flatMap((r) => r.items.filter((i) => i.kind === 'accessory').map((i) => i.quantity))),
+// ---------- shared read helpers (tenant-scoped, read-only) ----------
+//
+// Phase 2D: totals are computed with Mongo aggregation / bounded page
+// queries instead of fetching the tenant's whole history into Node.
+// Result rows are bounded by page size, distinct customers/suppliers, or
+// a single totals row. Definitions above are unchanged; every aggregate
+// total is re-checked as a safe integer before it leaves this module.
+
+const assertSafeTotal = (value, label = 'Money total') => {
+  if (!Number.isSafeInteger(value)) throw new Error(`${label} exceeds the safe integer poisha range.`);
+  return value;
+};
+
+/** Run an aggregation (joining `session` when given) and return its rows. */
+const aggregateRows = (Model, pipeline, session) => {
+  const query = Model.aggregate(pipeline);
+  if (session) query.session(session);
+  return query;
+};
+const aggregateOne = async (Model, pipeline, session) => (await aggregateRows(Model, pipeline, session))[0] ?? null;
+
+/** $group accumulator counting rows where any listed path is not a number.
+ *  The old in-Node sums threw on such corrupt rows; $sum would silently
+ *  skip them, so aggregates carry this count and we throw the same way. */
+const invalidCount = (...paths) => ({
+  $sum: { $cond: [{ $and: paths.map((path) => ({ $isNumber: path })) }, 0, 1] },
+});
+const checkInvalid = (...rows) => {
+  for (const row of rows) {
+    if (row?.invalid) throw new Error('Money values must be safe integers (poisha).');
+  }
+};
+/** Like invalidCount, but a missing/null path is allowed (treated as 0). */
+const invalidOptionalCount = (...paths) => ({
+  $sum: {
+    $cond: [{
+      $and: paths.map((path) => ({
+        $or: [{ $isNumber: path }, { $eq: [{ $type: path }, 'missing'] }, { $eq: [{ $type: path }, 'null'] }],
+      })),
+    }, 0, 1],
+  },
 });
 
-// ---------- shared read helpers (tenant-scoped, read-only) ----------
+/** Match rows whose effective date (paidAt ?? createdAt) is in [start, end).
+ *  `paidAt: null` matches a missing OR null paidAt, exactly the `??` rule;
+ *  each $or branch can use its own index (paidAt / createdAt). */
+const effectiveInRange = (range) => ({
+  $or: [
+    { paidAt: { $gte: range.start, $lt: range.end } },
+    { paidAt: null, createdAt: { $gte: range.start, $lt: range.end } },
+  ],
+});
+/** Same effective-date test as an aggregation expression (for $cond). */
+const effectiveInRangeExpr = (range) => ({
+  $let: {
+    vars: { effective: { $ifNull: ['$paidAt', '$createdAt'] } },
+    in: { $and: [{ $gte: ['$$effective', range.start] }, { $lt: ['$$effective', range.end] }] },
+  },
+});
 
-const supplierStreams = async (tenantId, session) => {
-  const purchases = await Purchase.find({ businessId: tenantId, status: 'posted' })
-    .select('totalAmountPoisha supplierId').session(session ?? null).lean();
-  const payments = await SupplierPayment.find({ businessId: tenantId, type: 'payment' })
-    .select('amountPoisha sourceType supplierId paidAt createdAt').session(session ?? null).lean();
-  const receipts = await RefillReceipt.find({ businessId: tenantId })
-    .select('items supplierId receivedAt').session(session ?? null).lean();
-  const replacements = await RefillReplacementReceipt.find({ businessId: tenantId })
-    .select('chargePoisha supplierId').session(session ?? null).lean();
+/** One bounded page + exact total count for a dated report. The `_id`
+ *  tiebreaker only makes equal-date ordering deterministic across pages. */
+const pageQuery = (Model, filter, sortField, session, page, limit) => Promise.all([
+  Model.countDocuments(filter).session(session ?? null),
+  Model.find(filter).sort({ [sortField]: -1, _id: -1 }).skip((page - 1) * limit).limit(limit)
+    .session(session ?? null).lean(),
+]);
 
-  const purchaseObligationsPoisha = sumPoisha(purchases.map((p) => p.totalAmountPoisha));
-  const purchasePaidPoisha = sumPoisha(payments.filter((p) => p.sourceType === 'purchase').map((p) => p.amountPoisha));
-  const refillChargesPoisha = sumPoisha(receipts.flatMap((r) => r.items.map((i) => i.chargePoisha)));
-  const refillReplacementChargesPoisha = sumPoisha(replacements.map((r) => r.chargePoisha));
-  const refillPaidPoisha = sumPoisha(payments.filter((p) => p.sourceType === 'refill_batch' || p.sourceType === 'advance').map((p) => p.amountPoisha));
+/**
+ * Supplier purchase/refill streams, aggregated per supplier (rows bounded
+ * by supplier count, never by history length). `present` preserves the
+ * historical supplier-due group membership exactly: a supplier appears
+ * when it has a posted purchase, a type='payment' supplier payment (any
+ * sourceType, incl. 'opening_balance'), or a refill receipt. A supplier
+ * with ONLY a replacement-receipt charge contributes to the totals but
+ * does not get its own group (unchanged behaviour, kept deliberately).
+ * When `month` is given, monthOutflowPoisha (type='payment', ALL
+ * sourceTypes, effective date in month) is folded into the same pass.
+ */
+const supplierStreams = async (tenantId, session, month = null) => {
+  const [purchaseRows, paymentRows, receiptFacet, replacementRows] = await Promise.all([
+    aggregateRows(Purchase, [
+      { $match: { businessId: tenantId, status: 'posted' } },
+      { $group: { _id: '$supplierId', total: { $sum: '$totalAmountPoisha' }, invalid: invalidCount('$totalAmountPoisha') } },
+    ], session),
+    aggregateRows(SupplierPayment, [
+      { $match: { businessId: tenantId, type: 'payment' } },
+      {
+        $group: {
+          _id: '$supplierId',
+          purchasePaid: { $sum: { $cond: [{ $eq: ['$sourceType', 'purchase'] }, '$amountPoisha', 0] } },
+          refillPaid: { $sum: { $cond: [{ $in: ['$sourceType', ['refill_batch', 'advance']] }, '$amountPoisha', 0] } },
+          monthOutflow: { $sum: month ? { $cond: [effectiveInRangeExpr(month), '$amountPoisha', 0] } : 0 },
+          invalid: invalidCount('$amountPoisha'),
+        },
+      },
+    ], session),
+    aggregateOne(RefillReceipt, [
+      { $match: { businessId: tenantId } },
+      {
+        $facet: {
+          suppliers: [{ $group: { _id: '$supplierId' } }],
+          charges: [
+            { $unwind: '$items' },
+            { $group: { _id: '$supplierId', total: { $sum: '$items.chargePoisha' }, invalid: invalidCount('$items.chargePoisha') } },
+          ],
+        },
+      },
+    ], session),
+    aggregateRows(RefillReplacementReceipt, [
+      { $match: { businessId: tenantId } },
+      { $group: { _id: '$supplierId', total: { $sum: '$chargePoisha' }, invalid: invalidCount('$chargePoisha') } },
+    ], session),
+  ]);
+  checkInvalid(...purchaseRows, ...paymentRows, ...(receiptFacet?.charges ?? []), ...replacementRows);
+
+  const bySupplier = new Map();
+  const entryFor = (supplierId) => {
+    const key = String(supplierId);
+    if (!bySupplier.has(key)) {
+      bySupplier.set(key, {
+        supplierId, present: false, obligationsPoisha: 0, purchasePaidPoisha: 0,
+        refillChargesPoisha: 0, refillPaidPoisha: 0,
+      });
+    }
+    return bySupplier.get(key);
+  };
+  for (const row of purchaseRows) { const e = entryFor(row._id); e.present = true; e.obligationsPoisha = assertSafeTotal(row.total); }
+  for (const row of paymentRows) {
+    const e = entryFor(row._id); e.present = true;
+    e.purchasePaidPoisha = assertSafeTotal(row.purchasePaid);
+    e.refillPaidPoisha = assertSafeTotal(row.refillPaid);
+  }
+  for (const row of receiptFacet?.suppliers ?? []) entryFor(row._id).present = true;
+  for (const row of receiptFacet?.charges ?? []) entryFor(row._id).refillChargesPoisha = assertSafeTotal(row.total);
+  for (const row of replacementRows) {
+    const e = entryFor(row._id);
+    e.refillChargesPoisha = assertSafeTotal(e.refillChargesPoisha + assertSafeTotal(row.total));
+  }
+
+  const entries = [...bySupplier.values()];
+  const purchaseObligationsPoisha = sumPoisha(entries.map((e) => e.obligationsPoisha));
+  const purchasePaidPoisha = sumPoisha(entries.map((e) => e.purchasePaidPoisha));
+  const refillChargesPoisha = sumPoisha(entries.map((e) => e.refillChargesPoisha));
+  const refillPaidPoisha = sumPoisha(entries.map((e) => e.refillPaidPoisha));
   return {
-    purchases, payments, receipts, replacements,
+    bySupplier,
     purchaseObligationsPoisha, purchasePaidPoisha,
-    purchaseDuePoisha: purchaseObligationsPoisha - purchasePaidPoisha,
-    refillChargesPoisha, refillReplacementChargesPoisha, refillPaidPoisha,
-    refillCreditPoisha: refillChargesPoisha + refillReplacementChargesPoisha - refillPaidPoisha,
+    purchaseDuePoisha: assertSafeTotal(purchaseObligationsPoisha - purchasePaidPoisha),
+    refillChargesPoisha, refillPaidPoisha,
+    refillCreditPoisha: assertSafeTotal(refillChargesPoisha - refillPaidPoisha),
+    monthOutflowPoisha: sumPoisha(paymentRows.map((row) => assertSafeTotal(row.monthOutflow))),
   };
 };
 
@@ -201,30 +329,116 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
   if (Number.isNaN(instant.getTime())) throw new ValidationError('now must be a valid date.', 'INVALID_DATE');
   const day = dhakaDayRange(instant);
   const month = dhakaMonthRange(instant);
-  const inRange = (date, range) => date && date >= range.start && date < range.end;
 
-  const [todaySales, allDueSales, receipts, batches, stocks, monthPayments, monthExpenses, streams] = await Promise.all([
-    Sale.find({ businessId: tenantId, status: { $ne: 'cancelled' }, saleDate: { $gte: day.start, $lt: day.end } })
-      .select('total paidAmount dueAmount items').session(session ?? null).lean(),
-    Sale.find({ businessId: tenantId, status: { $ne: 'cancelled' } })
-      .select('dueAmount customerId').session(session ?? null).lean(),
-    RefillReceipt.find({ businessId: tenantId, receivedAt: { $gte: day.start, $lt: day.end } })
-      .select('items').session(session ?? null).lean(),
-    RefillBatch.find({ businessId: tenantId, dispatchedAt: { $gte: day.start, $lt: day.end } })
-      .select('items').session(session ?? null).lean(),
-    Stock.find({ businessId: tenantId }).select('fullQty emptyQty damagedQty rejectedQty newQty accessoryQty').session(session ?? null).lean(),
-    Payment.find({ businessId: tenantId }).select('amount paidAt createdAt').session(session ?? null).lean(),
-    Expense.find({ businessId: tenantId, status: 'posted', expenseDate: { $gte: month.start, $lt: month.end } })
-      .select('amountPoisha').session(session ?? null).lean(),
-    supplierStreams(tenantId, session),
+  const [todayFacet, dueGroups, receiptFacet, batchFacet, stockRow, incomeRow, expenseRow, streams, openingDues] = await Promise.all([
+    aggregateOne(Sale, [
+      { $match: { businessId: tenantId, status: { $ne: 'cancelled' }, saleDate: { $gte: day.start, $lt: day.end } } },
+      {
+        $facet: {
+          docs: [{
+            $group: {
+              _id: null, count: { $sum: 1 },
+              total: { $sum: '$total' }, paid: { $sum: '$paidAmount' }, due: { $sum: '$dueAmount' },
+              invalid: invalidCount('$total', '$paidAmount', '$dueAmount'),
+            },
+          }],
+          items: [
+            { $unwind: '$items' },
+            {
+              $group: {
+                _id: null,
+                cylinderQuantity: { $sum: { $cond: [{ $ne: ['$items.kind', 'accessory'] }, '$items.quantity', 0] } },
+                accessoryQuantity: { $sum: { $cond: [{ $eq: ['$items.kind', 'accessory'] }, '$items.quantity', 0] } },
+                invalid: invalidCount('$items.quantity'),
+              },
+            },
+          ],
+        },
+      },
+    ], session),
+    // Outstanding due grouped by customer (rows = distinct customers).
+    aggregateRows(Sale, [
+      { $match: { businessId: tenantId, status: { $ne: 'cancelled' } } },
+      {
+        $group: {
+          _id: '$customerId',
+          due: { $sum: '$dueAmount' },
+          salesWithDue: { $sum: { $cond: [{ $gt: ['$dueAmount', 0] }, 1, 0] } },
+          invalid: invalidCount('$dueAmount'),
+        },
+      },
+    ], session),
+    aggregateOne(RefillReceipt, [
+      { $match: { businessId: tenantId, receivedAt: { $gte: day.start, $lt: day.end } } },
+      {
+        $facet: {
+          docs: [{ $group: { _id: null, count: { $sum: 1 } } }],
+          items: [
+            { $unwind: '$items' },
+            {
+              $group: {
+                _id: null,
+                fullQty: { $sum: '$items.fullQty' }, rejectedQty: { $sum: '$items.rejectedQty' },
+                damagedQty: { $sum: '$items.damagedQty' }, chargePoisha: { $sum: '$items.chargePoisha' },
+                invalid: invalidCount('$items.fullQty', '$items.rejectedQty', '$items.damagedQty', '$items.chargePoisha'),
+              },
+            },
+          ],
+        },
+      },
+    ], session),
+    aggregateOne(RefillBatch, [
+      { $match: { businessId: tenantId, dispatchedAt: { $gte: day.start, $lt: day.end } } },
+      {
+        $facet: {
+          docs: [{ $group: { _id: null, count: { $sum: 1 } } }],
+          items: [
+            { $unwind: '$items' },
+            { $group: { _id: null, dispatchedQty: { $sum: '$items.dispatchedQty' }, invalid: invalidCount('$items.dispatchedQty') } },
+          ],
+        },
+      },
+    ], session),
+    aggregateOne(Stock, [
+      { $match: { businessId: tenantId } },
+      {
+        $group: {
+          _id: null,
+          fullQty: { $sum: { $ifNull: ['$fullQty', 0] } },
+          emptyQty: { $sum: { $ifNull: ['$emptyQty', 0] } },
+          damagedQty: { $sum: { $ifNull: ['$damagedQty', 0] } },
+          rejectedQty: { $sum: { $ifNull: ['$rejectedQty', 0] } },
+          newQty: { $sum: { $ifNull: ['$newQty', 0] } },
+          accessoryQty: { $sum: { $ifNull: ['$accessoryQty', 0] } },
+          invalid: invalidOptionalCount('$fullQty', '$emptyQty', '$damagedQty', '$rejectedQty', '$newQty', '$accessoryQty'),
+        },
+      },
+    ], session),
+    aggregateOne(Payment, [
+      { $match: { businessId: tenantId, ...effectiveInRange(month) } },
+      { $group: { _id: null, total: { $sum: '$amount' }, invalid: invalidCount('$amount') } },
+    ], session),
+    aggregateOne(Expense, [
+      { $match: { businessId: tenantId, status: 'posted', expenseDate: { $gte: month.start, $lt: month.end } } },
+      { $group: { _id: null, total: { $sum: '$amountPoisha' }, invalid: invalidCount('$amountPoisha') } },
+    ], session),
+    supplierStreams(tenantId, session, month),
+    openingDueByCustomer(tenantId, { session }),
   ]);
 
-  const receiptItems = receipts.flatMap((r) => r.items);
-  const openingDues = await openingDueByCustomer(tenantId, { session });
+  const todayDocs = todayFacet?.docs[0] ?? { count: 0, total: 0, paid: 0, due: 0 };
+  const todayItems = todayFacet?.items[0] ?? { cylinderQuantity: 0, accessoryQuantity: 0 };
+  const receiptDocs = receiptFacet?.docs[0] ?? { count: 0 };
+  const receiptItems = receiptFacet?.items[0] ?? { fullQty: 0, rejectedQty: 0, damagedQty: 0, chargePoisha: 0 };
+  const batchDocs = batchFacet?.docs[0] ?? { count: 0 };
+  const batchItems = batchFacet?.items[0] ?? { dispatchedQty: 0 };
+  const stock = stockRow ?? { fullQty: 0, emptyQty: 0, damagedQty: 0, rejectedQty: 0, newQty: 0, accessoryQty: 0 };
+  checkInvalid(todayDocs, todayItems, receiptItems, batchItems, stock, incomeRow, expenseRow, ...dueGroups);
+
   const openingDueRemainingPoisha = sumPoisha([...openingDues.values()].map((o) => o.openingDueRemainingPoisha));
-  const todaySplit = splitQuantities(todaySales);
-  const monthIncomePayments = monthPayments.filter((p) => inRange(effectiveDate(p), month));
-  const monthSupplierPayments = streams.payments.filter((p) => inRange(effectiveDate(p), month));
+  const incomePoisha = assertSafeTotal(incomeRow?.total ?? 0);
+  const expensePoisha = assertSafeTotal(expenseRow?.total ?? 0);
+  const outflowPoisha = streams.monthOutflowPoisha;
 
   return {
     generatedAt: instant,
@@ -233,35 +447,35 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
       dayStart: day.start, dayEnd: day.end,
       // New-cylinder sales today (Sale rows only; refill is NOT a sale).
       sales: {
-        count: todaySales.length,
+        count: todayDocs.count,
         // `quantity` stays the cylinder count (historical); accessories separate.
-        quantity: todaySplit.cylinderQuantity,
-        cylinderQuantity: todaySplit.cylinderQuantity,
-        accessoryQuantity: todaySplit.accessoryQuantity,
-        totalPoisha: sumPoisha(todaySales.map((s) => s.total)),
-        paidPoisha: sumPoisha(todaySales.map((s) => s.paidAmount)),
-        duePoisha: sumPoisha(todaySales.map((s) => s.dueAmount)),
+        quantity: assertSafeTotal(todayItems.cylinderQuantity, 'Quantity total'),
+        cylinderQuantity: assertSafeTotal(todayItems.cylinderQuantity, 'Quantity total'),
+        accessoryQuantity: assertSafeTotal(todayItems.accessoryQuantity, 'Quantity total'),
+        totalPoisha: assertSafeTotal(todayDocs.total),
+        paidPoisha: assertSafeTotal(todayDocs.paid),
+        duePoisha: assertSafeTotal(todayDocs.due),
       },
       // Refill activity today, from immutable RefillReceipt / RefillBatch rows.
       refill: {
-        receiptCount: receipts.length,
-        fullQty: sumPoisha(receiptItems.map((i) => i.fullQty)),
-        rejectedQty: sumPoisha(receiptItems.map((i) => i.rejectedQty)),
-        damagedQty: sumPoisha(receiptItems.map((i) => i.damagedQty)),
-        cylindersReceived: sumPoisha(receiptItems.map((i) => i.fullQty + i.rejectedQty + i.damagedQty)),
-        chargePoisha: sumPoisha(receiptItems.map((i) => i.chargePoisha)),
-        dispatchedBatchCount: batches.length,
-        dispatchedQty: sumPoisha(batches.flatMap((b) => b.items.map((i) => i.dispatchedQty))),
+        receiptCount: receiptDocs.count,
+        fullQty: assertSafeTotal(receiptItems.fullQty, 'Quantity total'),
+        rejectedQty: assertSafeTotal(receiptItems.rejectedQty, 'Quantity total'),
+        damagedQty: assertSafeTotal(receiptItems.damagedQty, 'Quantity total'),
+        cylindersReceived: sumPoisha([receiptItems.fullQty, receiptItems.rejectedQty, receiptItems.damagedQty]),
+        chargePoisha: assertSafeTotal(receiptItems.chargePoisha),
+        dispatchedBatchCount: batchDocs.count,
+        dispatchedQty: assertSafeTotal(batchItems.dispatchedQty, 'Quantity total'),
       },
     },
     // Outstanding customer due: sum of Sale.dueAmount, non-cancelled sales.
     customerDue: {
       // Sale due + remaining opening due (আগের বাকি).
-      outstandingDuePoisha: sumPoisha(allDueSales.map((s) => s.dueAmount)) + openingDueRemainingPoisha,
+      outstandingDuePoisha: assertSafeTotal(sumPoisha(dueGroups.map((g) => assertSafeTotal(g.due))) + openingDueRemainingPoisha),
       openingDueRemainingPoisha,
-      salesWithDue: allDueSales.filter((s) => s.dueAmount > 0).length,
+      salesWithDue: sumPoisha(dueGroups.map((g) => g.salesWithDue)),
       customersWithDue: new Set([
-        ...allDueSales.filter((s) => s.dueAmount > 0 && s.customerId).map((s) => String(s.customerId)),
+        ...dueGroups.filter((g) => g.salesWithDue > 0 && g._id).map((g) => String(g._id)),
         ...openingDues.keys(),
       ]).size,
     },
@@ -271,36 +485,34 @@ export const getDashboard = async ({ businessId, now, session } = {}) => {
       purchaseObligationsPoisha: streams.purchaseObligationsPoisha,
       purchasePaidPoisha: streams.purchasePaidPoisha,
       refillCreditPoisha: streams.refillCreditPoisha,
-      refillChargesPoisha: streams.refillChargesPoisha + streams.refillReplacementChargesPoisha,
+      refillChargesPoisha: streams.refillChargesPoisha,
       refillPaidPoisha: streams.refillPaidPoisha,
       combined: false,
     },
     // Current stock buckets; `newQty` is separate new-cylinder inventory.
     stock: {
-      fullQty: sumPoisha(stocks.map((s) => s.fullQty ?? 0)),
-      emptyQty: sumPoisha(stocks.map((s) => s.emptyQty ?? 0)),
-      damagedQty: sumPoisha(stocks.map((s) => s.damagedQty ?? 0)),
-      rejectedQty: sumPoisha(stocks.map((s) => s.rejectedQty ?? 0)),
-      newQty: sumPoisha(stocks.map((s) => s.newQty ?? 0)),
+      fullQty: assertSafeTotal(stock.fullQty, 'Quantity total'),
+      emptyQty: assertSafeTotal(stock.emptyQty, 'Quantity total'),
+      damagedQty: assertSafeTotal(stock.damagedQty, 'Quantity total'),
+      rejectedQty: assertSafeTotal(stock.rejectedQty, 'Quantity total'),
+      newQty: assertSafeTotal(stock.newQty, 'Quantity total'),
       // Accessories are ordinary stock, never cylinders — reported apart.
-      accessoryQty: sumPoisha(stocks.map((s) => s.accessoryQty ?? 0)),
-      cylinderQty: sumPoisha(stocks.map((s) => (s.fullQty ?? 0) + (s.emptyQty ?? 0) + (s.damagedQty ?? 0) + (s.rejectedQty ?? 0) + (s.newQty ?? 0))),
+      accessoryQty: assertSafeTotal(stock.accessoryQty, 'Quantity total'),
+      cylinderQty: sumPoisha([stock.fullQty, stock.emptyQty, stock.damagedQty, stock.rejectedQty, stock.newQty]),
     },
     month: {
       monthStart: month.start, monthEnd: month.end,
       // Income = append-only customer Payment rows received this month.
-      incomePoisha: sumPoisha(monthIncomePayments.map((p) => p.amount)),
+      incomePoisha,
       incomeDefinition: 'Sum of customer Payment.amount (sales payments) with paidAt ?? createdAt in the current Asia/Dhaka month.',
       // Outflow = append-only SupplierPayment rows (type=payment, all sourceTypes, counted once) paid this month.
-      outflowPoisha: sumPoisha(monthSupplierPayments.map((p) => p.amountPoisha)),
+      outflowPoisha,
       outflowDefinition: 'Sum of SupplierPayment.amountPoisha (type=payment, all sourceTypes) with paidAt ?? createdAt in the current Asia/Dhaka month.',
       // Month balance = income − supplier outflow − expenses. Expenses used
       // to be reported beside the balance but left out of it.
-      netPoisha: sumPoisha(monthIncomePayments.map((p) => p.amount))
-        - sumPoisha(monthSupplierPayments.map((p) => p.amountPoisha))
-        - sumPoisha(monthExpenses.map((e) => e.amountPoisha)),
+      netPoisha: assertSafeTotal(incomePoisha - outflowPoisha - expensePoisha),
       // Step 8 Expense: posted expenses dated inside this Dhaka month; voided excluded.
-      expensePoisha: sumPoisha(monthExpenses.map((e) => e.amountPoisha)),
+      expensePoisha,
     },
   };
 };
@@ -324,21 +536,83 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
 
   if (type === 'purchases') {
     const filter = { businessId: tenantId, status: 'posted', purchasedAt: window };
-    const rows = await Purchase.find(filter).sort({ purchasedAt: -1 }).session(session ?? null).lean();
+    const [[total, rows], facet] = await Promise.all([
+      pageQuery(Purchase, filter, 'purchasedAt', session, p, l),
+      aggregateOne(Purchase, [
+        { $match: filter },
+        {
+          $facet: {
+            docs: [{
+              $group: {
+                _id: null, count: { $sum: 1 },
+                totalAmountPoisha: { $sum: '$totalAmountPoisha' },
+                paidPoisha: { $sum: '$amountPaidPoisha' }, duePoisha: { $sum: '$amountDuePoisha' },
+                invalid: invalidCount('$totalAmountPoisha', '$amountPaidPoisha', '$amountDuePoisha'),
+              },
+            }],
+            items: [
+              { $unwind: '$items' },
+              {
+                $group: {
+                  _id: null,
+                  cylinderQuantity: { $sum: { $cond: [{ $ne: ['$items.kind', 'accessory'] }, '$items.quantity', 0] } },
+                  accessoryQuantity: { $sum: { $cond: [{ $eq: ['$items.kind', 'accessory'] }, '$items.quantity', 0] } },
+                  invalid: invalidCount('$items.quantity'),
+                },
+              },
+            ],
+          },
+        },
+      ], session),
+    ]);
+    const docs = facet?.docs[0] ?? { count: 0, totalAmountPoisha: 0, paidPoisha: 0, duePoisha: 0 };
+    const itemsAgg = facet?.items[0] ?? { cylinderQuantity: 0, accessoryQuantity: 0 };
+    checkInvalid(docs, itemsAgg);
     const suppliers = await nameById(Supplier, tenantId, rows.map((r) => r.supplierId), session);
     const items = rows.map((r) => ({ ...r, supplierName: suppliers.get(String(r.supplierId))?.name ?? null }));
-    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(items, p, l), totals: {
-      count: rows.length,
-      ...splitQuantities(rows),
-      totalAmountPoisha: sumPoisha(rows.map((r) => r.totalAmountPoisha)),
-      paidPoisha: sumPoisha(rows.map((r) => r.amountPaidPoisha)),
-      duePoisha: sumPoisha(rows.map((r) => r.amountDuePoisha)),
+    return { ...base, ...pageMeta(total, p, l), items, totals: {
+      count: docs.count,
+      cylinderQuantity: assertSafeTotal(itemsAgg.cylinderQuantity, 'Quantity total'),
+      accessoryQuantity: assertSafeTotal(itemsAgg.accessoryQuantity, 'Quantity total'),
+      totalAmountPoisha: assertSafeTotal(docs.totalAmountPoisha),
+      paidPoisha: assertSafeTotal(docs.paidPoisha),
+      duePoisha: assertSafeTotal(docs.duePoisha),
     } };
   }
 
   if (type === 'sales') {
     const filter = { businessId: tenantId, status: { $ne: 'cancelled' }, saleDate: window };
-    const rows = await Sale.find(filter).sort({ saleDate: -1 }).session(session ?? null).lean();
+    const [[total, rows], facet] = await Promise.all([
+      pageQuery(Sale, filter, 'saleDate', session, p, l),
+      aggregateOne(Sale, [
+        { $match: filter },
+        {
+          $facet: {
+            docs: [{
+              $group: {
+                _id: null, count: { $sum: 1 },
+                totalPoisha: { $sum: '$total' }, paidPoisha: { $sum: '$paidAmount' }, duePoisha: { $sum: '$dueAmount' },
+                invalid: invalidCount('$total', '$paidAmount', '$dueAmount'),
+              },
+            }],
+            items: [
+              { $unwind: '$items' },
+              {
+                $group: {
+                  _id: null, quantity: { $sum: '$items.quantity' },
+                  cylinderQuantity: { $sum: { $cond: [{ $ne: ['$items.kind', 'accessory'] }, '$items.quantity', 0] } },
+                  accessoryQuantity: { $sum: { $cond: [{ $eq: ['$items.kind', 'accessory'] }, '$items.quantity', 0] } },
+                  invalid: invalidCount('$items.quantity'),
+                },
+              },
+            ],
+          },
+        },
+      ], session),
+    ]);
+    const docs = facet?.docs[0] ?? { count: 0, totalPoisha: 0, paidPoisha: 0, duePoisha: 0 };
+    const itemsAgg = facet?.items[0] ?? { quantity: 0, cylinderQuantity: 0, accessoryQuantity: 0 };
+    checkInvalid(docs, itemsAgg);
     // Rows carry only customerId; dealers read names, so resolve them here
     // (walk-in sales without a customer keep customerName: null).
     const customers = await nameById(Customer, tenantId, rows.map((r) => r.customerId), session);
@@ -351,66 +625,129 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
         customerPhone: customer ? (customer.mobile ?? customer.phone ?? null) : null,
       };
     });
-    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(items, p, l), totals: {
-      count: rows.length,
-      quantity: sumPoisha(rows.flatMap((r) => r.items.map((i) => i.quantity))),
-      ...splitQuantities(rows),
-      totalPoisha: sumPoisha(rows.map((r) => r.total)),
-      paidPoisha: sumPoisha(rows.map((r) => r.paidAmount)),
-      duePoisha: sumPoisha(rows.map((r) => r.dueAmount)),
+    return { ...base, ...pageMeta(total, p, l), items, totals: {
+      count: docs.count,
+      quantity: assertSafeTotal(itemsAgg.quantity, 'Quantity total'),
+      cylinderQuantity: assertSafeTotal(itemsAgg.cylinderQuantity, 'Quantity total'),
+      accessoryQuantity: assertSafeTotal(itemsAgg.accessoryQuantity, 'Quantity total'),
+      totalPoisha: assertSafeTotal(docs.totalPoisha),
+      paidPoisha: assertSafeTotal(docs.paidPoisha),
+      duePoisha: assertSafeTotal(docs.duePoisha),
     } };
   }
 
   if (type === 'refills') {
     const filter = { businessId: tenantId, receivedAt: window };
-    const rows = await RefillReceipt.find(filter).sort({ receivedAt: -1 }).session(session ?? null).lean();
-    const items = rows.flatMap((r) => r.items);
-    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(rows, p, l), totals: {
-      receiptCount: rows.length,
-      fullQty: sumPoisha(items.map((i) => i.fullQty)),
-      rejectedQty: sumPoisha(items.map((i) => i.rejectedQty)),
-      damagedQty: sumPoisha(items.map((i) => i.damagedQty)),
-      cylindersReceived: sumPoisha(items.map((i) => i.fullQty + i.rejectedQty + i.damagedQty)),
-      chargePoisha: sumPoisha(items.map((i) => i.chargePoisha)),
+    const [[total, rows], facet] = await Promise.all([
+      pageQuery(RefillReceipt, filter, 'receivedAt', session, p, l),
+      aggregateOne(RefillReceipt, [
+        { $match: filter },
+        {
+          $facet: {
+            docs: [{ $group: { _id: null, count: { $sum: 1 } } }],
+            items: [
+              { $unwind: '$items' },
+              {
+                $group: {
+                  _id: null,
+                  fullQty: { $sum: '$items.fullQty' }, rejectedQty: { $sum: '$items.rejectedQty' },
+                  damagedQty: { $sum: '$items.damagedQty' }, chargePoisha: { $sum: '$items.chargePoisha' },
+                  invalid: invalidCount('$items.fullQty', '$items.rejectedQty', '$items.damagedQty', '$items.chargePoisha'),
+                },
+              },
+            ],
+          },
+        },
+      ], session),
+    ]);
+    const docs = facet?.docs[0] ?? { count: 0 };
+    const itemsAgg = facet?.items[0] ?? { fullQty: 0, rejectedQty: 0, damagedQty: 0, chargePoisha: 0 };
+    checkInvalid(itemsAgg);
+    return { ...base, ...pageMeta(total, p, l), items: rows, totals: {
+      receiptCount: docs.count,
+      fullQty: assertSafeTotal(itemsAgg.fullQty, 'Quantity total'),
+      rejectedQty: assertSafeTotal(itemsAgg.rejectedQty, 'Quantity total'),
+      damagedQty: assertSafeTotal(itemsAgg.damagedQty, 'Quantity total'),
+      cylindersReceived: sumPoisha([itemsAgg.fullQty, itemsAgg.rejectedQty, itemsAgg.damagedQty]),
+      chargePoisha: assertSafeTotal(itemsAgg.chargePoisha),
     } };
   }
 
   if (type === 'expenses') {
     // Posted expenses only; voided rows stay in history but never in totals.
     const filter = { businessId: tenantId, status: 'posted', expenseDate: window };
-    const rows = await Expense.find(filter).sort({ expenseDate: -1 }).session(session ?? null).lean();
-    const byCategory = new Map();
-    for (const row of rows) {
-      const entry = byCategory.get(row.category) ?? { category: row.category, count: 0, amountPoisha: 0 };
-      entry.count += 1; entry.amountPoisha += row.amountPoisha;
-      byCategory.set(row.category, entry);
-    }
-    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(rows, p, l), totals: {
-      count: rows.length,
-      totalAmountPoisha: sumPoisha(rows.map((r) => r.amountPoisha)),
-      byCategory: [...byCategory.values()].sort((a, b) => b.amountPoisha - a.amountPoisha),
+    const [[total, rows], facet] = await Promise.all([
+      pageQuery(Expense, filter, 'expenseDate', session, p, l),
+      aggregateOne(Expense, [
+        { $match: filter },
+        {
+          $facet: {
+            docs: [{
+              $group: {
+                _id: null, count: { $sum: 1 },
+                totalAmountPoisha: { $sum: '$amountPoisha' }, invalid: invalidCount('$amountPoisha'),
+              },
+            }],
+            // Category ties break by name so the order is deterministic
+            // (the old in-Node sort kept first-seen order on ties).
+            byCategory: [
+              {
+                $group: {
+                  _id: '$category', count: { $sum: 1 },
+                  amountPoisha: { $sum: '$amountPoisha' }, invalid: invalidCount('$amountPoisha'),
+                },
+              },
+              { $sort: { amountPoisha: -1, _id: 1 } },
+            ],
+          },
+        },
+      ], session),
+    ]);
+    const docs = facet?.docs[0] ?? { count: 0, totalAmountPoisha: 0 };
+    const categoryRows = facet?.byCategory ?? [];
+    checkInvalid(docs, ...categoryRows);
+    return { ...base, ...pageMeta(total, p, l), items: rows, totals: {
+      count: docs.count,
+      totalAmountPoisha: assertSafeTotal(docs.totalAmountPoisha),
+      byCategory: categoryRows.map((row) => ({
+        category: row._id, count: row.count, amountPoisha: assertSafeTotal(row.amountPoisha),
+      })),
     } };
   }
 
   if (type === 'customer-due') {
-    const rows = await Sale.find({ businessId: tenantId, status: { $ne: 'cancelled' }, dueAmount: { $gt: 0 } })
-      .select('customerId total paidAmount dueAmount').session(session ?? null).lean();
+    // Grouped by customer in Mongo (rows = distinct customers with due).
+    const [dueRows, openingDues] = await Promise.all([
+      aggregateRows(Sale, [
+        { $match: { businessId: tenantId, status: { $ne: 'cancelled' }, dueAmount: { $gt: 0 } } },
+        {
+          $group: {
+            _id: '$customerId', salesCount: { $sum: 1 },
+            totalPoisha: { $sum: '$total' }, paidPoisha: { $sum: '$paidAmount' },
+            outstandingDuePoisha: { $sum: '$dueAmount' },
+            invalid: invalidCount('$total', '$paidAmount', '$dueAmount'),
+          },
+        },
+      ], session),
+      openingDueByCustomer(tenantId, { session }),
+    ]);
+    checkInvalid(...dueRows);
     const byCustomer = new Map();
-    for (const row of rows) {
-      const key = row.customerId ? String(row.customerId) : null;
-      const entry = byCustomer.get(key) ?? { customerId: row.customerId ?? null, salesCount: 0, totalPoisha: 0, paidPoisha: 0, outstandingDuePoisha: 0 };
-      entry.salesCount += 1; entry.totalPoisha += row.total; entry.paidPoisha += row.paidAmount; entry.outstandingDuePoisha += row.dueAmount;
-      byCustomer.set(key, entry);
+    for (const row of dueRows) {
+      byCustomer.set(row._id ? String(row._id) : null, {
+        customerId: row._id ?? null, salesCount: row.salesCount,
+        totalPoisha: assertSafeTotal(row.totalPoisha), paidPoisha: assertSafeTotal(row.paidPoisha),
+        outstandingDuePoisha: assertSafeTotal(row.outstandingDuePoisha),
+      });
     }
     // Merge remaining opening due (আগের বাকি) into each customer's balance;
     // a customer with only opening due still appears.
-    const openingDues = await openingDueByCustomer(tenantId, { session });
     for (const [key, opening] of openingDues) {
       const entry = byCustomer.get(key) ?? { customerId: opening.customer._id, salesCount: 0, totalPoisha: 0, paidPoisha: 0, outstandingDuePoisha: 0 };
       entry.openingDuePoisha = opening.openingDuePoisha;
       entry.openingDuePaidPoisha = opening.openingDuePaidPoisha;
       entry.openingDueRemainingPoisha = opening.openingDueRemainingPoisha;
-      entry.outstandingDuePoisha += opening.openingDueRemainingPoisha;
+      entry.outstandingDuePoisha = assertSafeTotal(entry.outstandingDuePoisha + opening.openingDueRemainingPoisha);
       byCustomer.set(key, entry);
     }
     const customers = await nameById(Customer, tenantId, [...byCustomer.keys()], session);
@@ -428,20 +765,17 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
 
   if (type === 'supplier-due') {
     const streams = await supplierStreams(tenantId, session);
-    const ids = new Set([
-      ...streams.purchases.map((r) => String(r.supplierId)),
-      ...streams.payments.map((r) => String(r.supplierId)),
-      ...streams.receipts.map((r) => String(r.supplierId)),
-    ]);
-    const suppliers = await nameById(Supplier, tenantId, [...ids], session);
-    const groups = [...ids].map((id) => {
-      const obligations = sumPoisha(streams.purchases.filter((r) => String(r.supplierId) === id).map((r) => r.totalAmountPoisha));
-      const purchasePaid = sumPoisha(streams.payments.filter((r) => String(r.supplierId) === id && r.sourceType === 'purchase').map((r) => r.amountPoisha));
-      const charges = sumPoisha(streams.receipts.filter((r) => String(r.supplierId) === id).flatMap((r) => r.items.map((i) => i.chargePoisha)))
-        + sumPoisha(streams.replacements.filter((r) => String(r.supplierId) === id).map((r) => r.chargePoisha));
-      const refillPaid = sumPoisha(streams.payments.filter((r) => String(r.supplierId) === id && (r.sourceType === 'refill_batch' || r.sourceType === 'advance')).map((r) => r.amountPoisha));
+    const present = [...streams.bySupplier.values()].filter((e) => e.present);
+    const suppliers = await nameById(Supplier, tenantId, present.map((e) => e.supplierId), session);
+    const groups = present.map((e) => {
+      const id = String(e.supplierId);
       // Purchase due and refill credit stay as separate fields per supplier.
-      return { supplierId: id, supplierName: suppliers.get(id)?.name ?? null, purchaseDuePoisha: obligations - purchasePaid, refillCreditPoisha: charges - refillPaid, combined: false };
+      return {
+        supplierId: id, supplierName: suppliers.get(id)?.name ?? null,
+        purchaseDuePoisha: assertSafeTotal(e.obligationsPoisha - e.purchasePaidPoisha),
+        refillCreditPoisha: assertSafeTotal(e.refillChargesPoisha - e.refillPaidPoisha),
+        combined: false,
+      };
     }).sort((a, b) => (b.purchaseDuePoisha + b.refillCreditPoisha) - (a.purchaseDuePoisha + a.refillCreditPoisha));
     return { ...base, ...pageMeta(groups.length, p, l), items: paginate(groups, p, l), totals: {
       suppliersWithBalance: groups.length,
@@ -453,7 +787,29 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
 
   if (type === 'stock-movements') {
     const filter = { businessId: tenantId, createdAt: window };
-    const rows = await StockMovement.find(filter).sort({ createdAt: -1 }).session(session ?? null).lean();
+    const [[total, rows], totalsRow] = await Promise.all([
+      pageQuery(StockMovement, filter, 'createdAt', session, p, l),
+      aggregateOne(StockMovement, [
+        { $match: filter },
+        {
+          $group: {
+            _id: null, count: { $sum: 1 },
+            quantityIn: { $sum: { $cond: [{ $eq: ['$direction', 'in'] }, '$quantity', 0] } },
+            quantityOut: { $sum: { $cond: [{ $eq: ['$direction', 'out'] }, '$quantity', 0] } },
+            cylinderQuantityIn: { $sum: { $cond: [{ $and: [{ $eq: ['$direction', 'in'] }, { $ne: ['$stockBucket', 'accessory'] }] }, '$quantity', 0] } },
+            cylinderQuantityOut: { $sum: { $cond: [{ $and: [{ $eq: ['$direction', 'out'] }, { $ne: ['$stockBucket', 'accessory'] }] }, '$quantity', 0] } },
+            accessoryQuantityIn: { $sum: { $cond: [{ $and: [{ $eq: ['$direction', 'in'] }, { $eq: ['$stockBucket', 'accessory'] }] }, '$quantity', 0] } },
+            accessoryQuantityOut: { $sum: { $cond: [{ $and: [{ $eq: ['$direction', 'out'] }, { $eq: ['$stockBucket', 'accessory'] }] }, '$quantity', 0] } },
+            invalid: invalidCount('$quantity'),
+          },
+        },
+      ], session),
+    ]);
+    const totals = totalsRow ?? {
+      count: 0, quantityIn: 0, quantityOut: 0, cylinderQuantityIn: 0,
+      cylinderQuantityOut: 0, accessoryQuantityIn: 0, accessoryQuantityOut: 0,
+    };
+    checkInvalid(totals);
     const productIds = [...new Set(rows.map((r) => String(r.productId)))];
     const products = productIds.length
       ? await Product.find({ businessId: tenantId, _id: { $in: productIds } })
@@ -464,22 +820,42 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
       const product = productById.get(String(r.productId));
       return { ...r, productName: productLabel(product), productKind: product?.kind ?? null };
     });
-    const qty = (direction, accessory) => sumPoisha(items
-      .filter((r) => r.direction === direction && (r.stockBucket === 'accessory') === accessory)
-      .map((r) => r.quantity));
-    return { ...base, ...pageMeta(rows.length, p, l), items: paginate(items, p, l), totals: {
-      count: rows.length,
-      quantityIn: sumPoisha(rows.filter((r) => r.direction === 'in').map((r) => r.quantity)),
-      quantityOut: sumPoisha(rows.filter((r) => r.direction === 'out').map((r) => r.quantity)),
-      cylinderQuantityIn: qty('in', false),
-      cylinderQuantityOut: qty('out', false),
-      accessoryQuantityIn: qty('in', true),
-      accessoryQuantityOut: qty('out', true),
+    return { ...base, ...pageMeta(total, p, l), items, totals: {
+      count: totals.count,
+      quantityIn: assertSafeTotal(totals.quantityIn, 'Quantity total'),
+      quantityOut: assertSafeTotal(totals.quantityOut, 'Quantity total'),
+      cylinderQuantityIn: assertSafeTotal(totals.cylinderQuantityIn, 'Quantity total'),
+      cylinderQuantityOut: assertSafeTotal(totals.cylinderQuantityOut, 'Quantity total'),
+      accessoryQuantityIn: assertSafeTotal(totals.accessoryQuantityIn, 'Quantity total'),
+      accessoryQuantityOut: assertSafeTotal(totals.accessoryQuantityOut, 'Quantity total'),
     } };
   }
 
   // current-stock (snapshot; range validated above when supplied, not applied)
-  const found = await Stock.find({ businessId: tenantId }).sort({ productId: 1 }).session(session ?? null).lean();
+  const [[total, found], totalsRow] = await Promise.all([
+    Promise.all([
+      Stock.countDocuments({ businessId: tenantId }).session(session ?? null),
+      Stock.find({ businessId: tenantId }).sort({ productId: 1, _id: 1 }).skip((p - 1) * l).limit(l)
+        .session(session ?? null).lean(),
+    ]),
+    aggregateOne(Stock, [
+      { $match: { businessId: tenantId } },
+      {
+        $group: {
+          _id: null,
+          fullQty: { $sum: { $ifNull: ['$fullQty', 0] } },
+          emptyQty: { $sum: { $ifNull: ['$emptyQty', 0] } },
+          damagedQty: { $sum: { $ifNull: ['$damagedQty', 0] } },
+          rejectedQty: { $sum: { $ifNull: ['$rejectedQty', 0] } },
+          newQty: { $sum: { $ifNull: ['$newQty', 0] } },
+          accessoryQty: { $sum: { $ifNull: ['$accessoryQty', 0] } },
+          invalid: invalidOptionalCount('$fullQty', '$emptyQty', '$damagedQty', '$rejectedQty', '$newQty', '$accessoryQty'),
+        },
+      },
+    ], session),
+  ]);
+  const stockTotals = totalsRow ?? { fullQty: 0, emptyQty: 0, damagedQty: 0, rejectedQty: 0, newQty: 0, accessoryQty: 0 };
+  checkInvalid(stockTotals);
   // Rows created before every bucket was set on insert may be missing
   // a quantity field (e.g. accessory rows without newQty) — report
   // them as 0 so clients never receive undefined quantities.
@@ -499,13 +875,13 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
     newQty: r.newQty ?? 0,
     accessoryQty: r.accessoryQty ?? 0,
   }));
-  return { ...base, ...pageMeta(rows.length, p, l), items: paginate(rows, p, l), totals: {
-    fullQty: sumPoisha(rows.map((r) => r.fullQty ?? 0)),
-    emptyQty: sumPoisha(rows.map((r) => r.emptyQty ?? 0)),
-    damagedQty: sumPoisha(rows.map((r) => r.damagedQty ?? 0)),
-    rejectedQty: sumPoisha(rows.map((r) => r.rejectedQty ?? 0)),
-    newQty: sumPoisha(rows.map((r) => r.newQty ?? 0)),
-    accessoryQty: sumPoisha(rows.map((r) => r.accessoryQty ?? 0)),
-    cylinderQty: sumPoisha(rows.map((r) => r.fullQty + r.emptyQty + r.damagedQty + r.rejectedQty + r.newQty)),
+  return { ...base, ...pageMeta(total, p, l), items: rows, totals: {
+    fullQty: assertSafeTotal(stockTotals.fullQty, 'Quantity total'),
+    emptyQty: assertSafeTotal(stockTotals.emptyQty, 'Quantity total'),
+    damagedQty: assertSafeTotal(stockTotals.damagedQty, 'Quantity total'),
+    rejectedQty: assertSafeTotal(stockTotals.rejectedQty, 'Quantity total'),
+    newQty: assertSafeTotal(stockTotals.newQty, 'Quantity total'),
+    accessoryQty: assertSafeTotal(stockTotals.accessoryQty, 'Quantity total'),
+    cylinderQty: sumPoisha([stockTotals.fullQty, stockTotals.emptyQty, stockTotals.damagedQty, stockTotals.rejectedQty, stockTotals.newQty]),
   } };
 };

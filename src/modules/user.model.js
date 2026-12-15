@@ -33,6 +33,14 @@ const userSchema = new mongoose.Schema(
     // Optional contact phone. Set by the dealer when creating a staff
     // (salesman) account; Better Auth does not manage this field.
     phone: { type: String, trim: true, maxlength: 20 },
+    // One free trial per USER (owner policy, Phase 2B Task 5 option A):
+    // stamped atomically in the business-creation transaction when this
+    // user's first business claims the free first month. Absent on users
+    // who have never claimed it — including pre-policy users, whose
+    // eligibility is then decided by existing owner memberships (see
+    // business.service createBusiness), never retroactively changed.
+    freeTrialClaimedAt: { type: Date },
+    freeTrialBusinessId: { type: mongoose.Schema.Types.ObjectId, ref: 'Business' },
   },
   { timestamps: true },
 );

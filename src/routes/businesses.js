@@ -40,14 +40,14 @@ export const createBusinessRouter = (auth) => {
   router.post('/', requireAuthentication(auth), async (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
-      const business = await createBusiness({
+      const { business, trialGranted } = await createBusiness({
         name: body.name,
         slug: body.slug,
         contact: body.contact,
         address: body.address,
         createdBy: req.auth.userId,
       });
-      return res.status(201).json({ business });
+      return res.status(201).json({ business, trialGranted });
     } catch (error) {
       // Status/code mapping lives in the central HTTP mapper, never here.
       return next(error);

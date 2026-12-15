@@ -20,8 +20,10 @@ import BusinessMember from './business-member.model.js';
 import Counter from './counter.model.js';
 import Customer from './customer.model.js';
 import CylinderSize from './cylinder-size.model.js';
+import DeliveryTrip from './delivery-trip.model.js';
 import Expense from './expense.model.js';
 import ExpenseCategory from './expense-category.model.js';
+import Notification from './notification.model.js';
 import Payment from './payment.model.js';
 import Product from './product.model.js';
 import Purchase from './purchase.model.js';
@@ -422,9 +424,10 @@ const dealerStateDto = (business) => ({
 });
 
 /** The platform owner's own business is undeletable, full stop. */
-const assertNotAdminOwnBusiness = async (businessId, adminId) => {
-  const own = await BusinessMember.exists({ businessId, userId: adminId, role: 'owner' });
-  if (own) {
+const assertNotAdminOwnBusiness = async (businessId, adminId, session) => {
+  const query = BusinessMember.exists({ businessId, userId: adminId, role: 'owner' });
+  if (session) query.session(session);
+  if (await query) {
     throw new ConflictError(
       'You cannot delete your own business.',
       'CANNOT_DELETE_OWN_BUSINESS',
@@ -433,109 +436,274 @@ const assertNotAdminOwnBusiness = async (businessId, adminId) => {
 };
 
 /**
+ * Retry an operation through Mongo WriteConflict (112), with backoff.
+ *
+ * A large permanent-erase transaction holds its write on the business
+ * row for as long as the erase takes; a concurrent restore/delete
+ * guarded update conflicts on that row on EVERY attempt until the
+ * erase commits or rolls back. The old immediate 5-attempt loop
+ * burned through its retries in milliseconds and leaked the raw 112
+ * as a 500. Backoff (~4.5s total) lets a normal erase finish so the
+ * guard re-evaluates against committed state (restore then 404s on
+ * the erased business, or succeeds after a rollback); an erase still
+ * running after the budget surfaces as a clean, retryable 409 —
+ * never a raw Mongo error. Exported for unit tests.
+ */
+const WRITE_CONFLICT_DELAYS_MS = Object.freeze([50, 100, 200, 400, 800, 1000, 1000, 1000]);
+
+export const withWriteConflictRetry = async (operation, {
+  code = 'DEALER_UPDATE_CONFLICT',
+  message = 'This dealer is being updated or permanently erased. Please try again.',
+  delays = WRITE_CONFLICT_DELAYS_MS,
+  sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+} = {}) => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (error?.code !== 112) throw error; // only WriteConflict is retryable here
+      if (attempt >= delays.length) throw new ConflictError(message, code);
+      await sleep(delays[attempt]);
+    }
+  }
+};
+
+/** One guarded native update on the business row (see above). */
+const guardedBusinessUpdate = async (filter, update, conflict) => withWriteConflictRetry(
+  () => Business.collection.findOneAndUpdate(filter, update, { returnDocument: 'after' }),
+  conflict,
+);
+
+/**
  * SOFT-delete a dealer: the business is stamped `deleted` (+ deletedAt)
  * and disappears from the default admin list and from the dealer's own
  * business picker. Tenant access dies at the tenant-resolution layer
  * (requireTenant answers 403 BUSINESS_DELETED), so the dealer cannot
  * use the app at all — but NO data is removed: every financial record
  * stays in the database, restorable in one step. Idempotent.
+ *
+ * The stamp is ONE atomic guarded update (never read-then-save), so a
+ * concurrent restore/permanent-erase cannot interleave with a stale
+ * in-memory copy: whichever guarded write lands first wins, the other
+ * re-reads the committed state.
  */
 export const adminDeleteDealer = async ({ businessId, adminId, now = new Date() } = {}) => {
   const id = requireObjectId(businessId, 'business id');
   const admin = requireObjectId(adminId, 'admin id');
-  const business = await Business.findById(id);
-  if (!business) throw new NotFoundError('Business was not found.', 'BUSINESS_NOT_FOUND');
   await assertNotAdminOwnBusiness(id, admin);
-  if (business.status !== 'deleted') {
-    business.status = 'deleted';
-    business.deletedAt = now;
-    await business.save();
-  }
-  return { business: dealerStateDto(business) };
+  const updated = await guardedBusinessUpdate(
+    { _id: id, status: { $ne: 'deleted' } },
+    { $set: { status: 'deleted', deletedAt: now, updatedAt: now } },
+  );
+  if (updated) return { business: dealerStateDto(updated) };
+  const business = await Business.findById(id).lean();
+  if (!business) throw new NotFoundError('Business was not found.', 'BUSINESS_NOT_FOUND');
+  return { business: dealerStateDto(business) }; // already deleted: idempotent
 };
 
 /**
  * Restore a soft-deleted dealer: status back to `active`, stamp
  * cleared, access works again. Restoring a business that is not
  * deleted is a no-op success.
+ *
+ * Atomic and claim-aware: the guarded update refuses a business a
+ * permanent erase has claimed (`permanentDeleteClaimedAt`, written
+ * inside the erase transaction — see below), so restore can never
+ * resurrect a dealer mid-erase. If the erase commits first the
+ * business is simply gone (404); if restore lands first the erase's
+ * claim no longer matches `status: 'deleted'` and it 409s.
  */
 export const adminRestoreDealer = async ({ businessId, adminId, now = new Date() } = {}) => {
   const id = requireObjectId(businessId, 'business id');
   requireObjectId(adminId, 'admin id');
-  const business = await Business.findById(id);
+  const updated = await guardedBusinessUpdate(
+    { _id: id, status: 'deleted', permanentDeleteClaimedAt: { $exists: false } },
+    { $set: { status: 'active', updatedAt: now }, $unset: { deletedAt: '' } },
+    // Same clean 409 as the visible-claim path below when a large
+    // erase outlasts the WriteConflict retry budget.
+    {
+      code: 'DEALER_ERASE_IN_PROGRESS',
+      message: 'This dealer is being permanently erased and cannot be restored.',
+    },
+  );
+  if (updated) return { business: dealerStateDto(updated) };
+  const business = await Business.collection.findOne({ _id: id });
   if (!business) throw new NotFoundError('Business was not found.', 'BUSINESS_NOT_FOUND');
   if (business.status === 'deleted') {
-    business.status = 'active';
-    business.deletedAt = undefined;
-    await business.save();
+    throw new ConflictError(
+      'This dealer is being permanently erased and cannot be restored.',
+      'DEALER_ERASE_IN_PROGRESS',
+    );
   }
-  return { business: dealerStateDto(business) };
+  return { business: dealerStateDto(business) }; // not deleted: no-op success
 };
 
 /**
  * Every tenant collection, enumerated from the models: a permanent
  * erase removes each document carrying the businessId. Shared catalog
- * rows (businessId null) are never matched.
+ * rows (Brand/CylinderSize with `businessId: null`) are never matched.
+ * Business (the tenant row itself) and User (global identity, handled
+ * separately below) are the only models without a `businessId`.
+ * Exported so tests can assert this list still covers every model
+ * that carries a `businessId` — a new tenant model must be added here.
  */
-const TENANT_MODELS = Object.freeze([
-  Brand, BusinessMember, Counter, Customer, CylinderSize, Expense,
-  ExpenseCategory, Payment, Product, Purchase, RefillBatch,
-  RefillIssueResolution, RefillRate, RefillReceipt,
+export const TENANT_MODELS = Object.freeze([
+  Brand, BusinessMember, Counter, Customer, CylinderSize, DeliveryTrip,
+  Expense, ExpenseCategory, Notification, Payment, Product, Purchase,
+  RefillBatch, RefillIssueResolution, RefillRate, RefillReceipt,
   RefillReplacementReceipt, Sale, Stock, StockMovement, Subscription,
   SubscriptionPayment, Supplier, SupplierPayment, Warehouse,
 ]);
 
 /**
+ * Every Better Auth `verification` row belonging to one erased user.
+ *
+ * Verified against the installed better-auth: a password reset writes
+ * `{ identifier: 'reset-password:<token>', value: user.id }`
+ * (api/routes/password.mjs) and a delete-account verification writes
+ * `{ identifier: 'delete-account-<token>', value: user.id }`
+ * (api/routes/update-user.mjs) — the token is in the identifier and
+ * the OWNER is in `value` (the user id as a string). The old purge
+ * matched `identifier: <email>` only, so it deleted none of these and
+ * left live reset tokens behind for erased users. Both value shapes
+ * are matched (string as written, ObjectId belt-and-braces, mirroring
+ * the session/account purge), the identifier prefix is required so an
+ * unrelated row that merely carries the same value is never touched,
+ * and the legacy email-keyed shape stays covered. Exported for tests.
+ */
+export const verificationPurgeFilter = ({ userId, email } = {}) => {
+  const valueKeys = [String(userId), userId];
+  const clauses = [
+    { identifier: { $regex: '^reset-password:' }, value: { $in: valueKeys } },
+    { identifier: { $regex: '^delete-account-' }, value: { $in: valueKeys } },
+  ];
+  if (typeof email === 'string' && email) {
+    clauses.push({ identifier: { $in: [email, email.toLowerCase()] } });
+  }
+  return { $or: clauses };
+};
+
+/**
  * PERMANENTLY erase a dealer — only allowed on an ALREADY soft-deleted
  * business (409 otherwise), and never on the platform owner's own
- * business (409). Removes the business document, every tenant document
- * across all collections, and the user accounts that belonged ONLY to
- * this business (a user with memberships elsewhere keeps their
- * account; their Better Auth sessions/accounts go with a removed
- * account). The purge deliberately uses the native driver: the
- * append-only delete guards on financial models exist to stop
- * application-level deletes, and this platform-level erasure — gated
- * behind a prior soft delete — is the one sanctioned exception.
+ * business (409).
+ *
+ * Atomic: the claim, every tenant delete, the orphaned-user purge and
+ * the business row itself commit or roll back together in ONE
+ * transaction (kernel `inTransaction`, snapshot + majority — requires
+ * the replica set the rest of the money/stock writes already require).
+ * The first write is the atomic claim — stamping
+ * `permanentDeleteClaimedAt` on a still-`deleted`, unclaimed business.
+ * Because the claim lives in the same transaction, a rollback leaves
+ * no stuck claim, a concurrent restore's guarded update cannot match
+ * a claimed business, and a concurrent second erase cannot claim it
+ * twice; a restore that committed first makes the claim miss
+ * (`status` no longer `deleted`) and the erase 409s untouched.
+ *
+ * What goes, by existing intent ("permanent erase" = no trace):
+ *   - every tenant document in TENANT_MODELS, INCLUDING Subscription,
+ *     SubscriptionPayment (billing history), Counter (invoice
+ *     sequences) and BusinessMember rows — all carry only this
+ *     businessId and are meaningless without the business;
+ *   - user accounts that belonged ONLY to this business, with their
+ *     Better Auth `session`/`account` rows and any `verification`
+ *     rows belonging to them (see `verificationPurgeFilter` — reset
+ *     tokens are keyed by token, owned via `value: userId`, NOT by
+ *     email). A user with a membership in another
+ *     business is a shared global identity and is NEVER deleted (nor
+ *     are their sessions); a `super_admin` account is likewise kept
+ *     even if this was its only membership — erasing a dealer must
+ *     not be able to remove the platform owner.
+ *
+ * Auth-row key types: the Better Auth Mongo adapter stores reference
+ * fields (`session.userId`, `account.userId`) as ObjectId — verified
+ * in @better-auth/mongo-adapter's transform, and staff.service.js
+ * inserts the same ObjectId shape directly. The previous purge matched
+ * `String(userId)` only, so it deleted nothing and orphaned live
+ * sessions/credentials. Both shapes are matched here so any legacy
+ * string-keyed row is purged too; the credential `accountId` (a
+ * string equal to the user id) is matched as a belt-and-braces extra.
+ *
+ * The purge deliberately uses the native driver: the append-only
+ * delete guards on financial models exist to stop application-level
+ * deletes, and this platform-level erasure — gated behind a prior
+ * soft delete — is the one sanctioned exception. Native writes still
+ * join the transaction via `{ session }`.
  */
-export const adminPermanentDeleteDealer = async ({ businessId, adminId } = {}) => {
+export const adminPermanentDeleteDealer = async ({ businessId, adminId, now = new Date() } = {}) => {
   const id = requireObjectId(businessId, 'business id');
   const admin = requireObjectId(adminId, 'admin id');
-  const business = await Business.findById(id).select('_id status').lean();
-  if (!business) throw new NotFoundError('Business was not found.', 'BUSINESS_NOT_FOUND');
-  await assertNotAdminOwnBusiness(id, admin);
-  if (business.status !== 'deleted') {
-    throw new ConflictError(
-      'Only a soft-deleted dealer can be permanently erased. Delete the dealer first.',
-      'BUSINESS_NOT_DELETED',
+
+  return inTransaction(async (session) => {
+    await assertNotAdminOwnBusiness(id, admin, session);
+    // Atomic claim: only a soft-deleted, not-yet-claimed business.
+    const claimed = await Business.collection.findOneAndUpdate(
+      { _id: id, status: 'deleted', permanentDeleteClaimedAt: { $exists: false } },
+      { $set: { permanentDeleteClaimedAt: now, updatedAt: now } },
+      { session, returnDocument: 'after' },
     );
-  }
-
-  // Remember who belonged to this business BEFORE the purge.
-  const memberUserIds = await BusinessMember.find({ businessId: id }).distinct('userId');
-
-  let removedDocuments = 0;
-  for (const Model of TENANT_MODELS) {
-    const result = await Model.collection.deleteMany({ businessId: id });
-    removedDocuments += result.deletedCount ?? 0;
-  }
-
-  // Users whose every membership just vanished lose their accounts.
-  let removedUsers = 0;
-  for (const userId of memberUserIds) {
-    const remaining = await BusinessMember.countDocuments({ userId });
-    if (remaining > 0) continue;
-    const removed = await User.collection.deleteOne({ _id: userId });
-    if (removed.deletedCount) {
-      removedUsers += 1;
-      // Better Auth session/account rows keyed by the user id string.
-      for (const name of ['session', 'account']) {
-        await Business.db.collection(name).deleteMany({ userId: String(userId) }).catch(() => {});
+    if (!claimed) {
+      const business = await Business.collection.findOne({ _id: id }, { session });
+      if (!business) throw new NotFoundError('Business was not found.', 'BUSINESS_NOT_FOUND');
+      if (business.status !== 'deleted') {
+        throw new ConflictError(
+          'Only a soft-deleted dealer can be permanently erased. Delete the dealer first.',
+          'BUSINESS_NOT_DELETED',
+        );
       }
+      throw new ConflictError(
+        'This dealer is already being permanently erased.',
+        'DEALER_ERASE_IN_PROGRESS',
+      );
     }
-  }
+    // Remember who belonged to this business BEFORE the purge.
+    const memberUserIds = await BusinessMember.find({ businessId: id })
+      .distinct('userId').session(session);
 
-  await Business.collection.deleteOne({ _id: id });
-  return { deleted: true, businessId: String(id), removedDocuments, removedUsers };
+    let removedDocuments = 0;
+    for (const Model of TENANT_MODELS) {
+      const result = await Model.collection.deleteMany({ businessId: id }, { session });
+      removedDocuments += result.deletedCount ?? 0;
+    }
+
+    // Users whose every membership just vanished lose their accounts.
+    // Memberships are re-counted AFTER this business's rows are gone,
+    // inside the same snapshot, so a shared user is always kept.
+    let removedUsers = 0;
+    let removedAuthRecords = 0;
+    const db = Business.db;
+    for (const userId of memberUserIds) {
+      const remaining = await BusinessMember.countDocuments({ userId }).session(session);
+      if (remaining > 0) continue;
+      const user = await User.collection.findOne({ _id: userId }, { session });
+      if (!user || user.platformRole === 'super_admin') continue;
+      const userIdKeys = [userId, String(userId)]; // ObjectId + legacy string shape
+      for (const name of ['session', 'account']) {
+        const filter = name === 'account'
+          ? { $or: [{ userId: { $in: userIdKeys } }, { providerId: 'credential', accountId: String(userId) }] }
+          : { userId: { $in: userIdKeys } };
+        const result = await db.collection(name).deleteMany(filter, { session });
+        removedAuthRecords += result.deletedCount ?? 0;
+      }
+      // Verification rows: reset/delete tokens carry the owner in
+      // `value`, not the email in `identifier` — purge every shape
+      // belonging to this user, with or without an email on file.
+      const verification = await db.collection('verification')
+        .deleteMany(verificationPurgeFilter({ userId, email: user.email }), { session });
+      removedAuthRecords += verification.deletedCount ?? 0;
+      const removed = await User.collection.deleteOne({ _id: userId }, { session });
+      removedUsers += removed.deletedCount ?? 0;
+    }
+
+    await Business.collection.deleteOne({ _id: id }, { session });
+    return {
+      deleted: true,
+      businessId: String(id),
+      removedDocuments,
+      removedUsers,
+      removedAuthRecords,
+    };
+  });
 };
 
 /**

@@ -93,6 +93,9 @@ stockMovementSchema.index(
 // Source tracing (no uniqueness here; source-level idempotency lives on source docs).
 stockMovementSchema.index({ businessId: 1, sourceType: 1, sourceId: 1, sourceLineId: 1 });
 stockMovementSchema.index({ businessId: 1, movementGroupId: 1 });
+// Phase 2D: stock-movements report matches businessId + createdAt window
+// and sorts by createdAt, with no product/movementType filter.
+stockMovementSchema.index({ businessId: 1, createdAt: -1 });
 
 // Append-only enforcement, mirroring Payment/SupplierPayment. Corrections are new movements.
 stockMovementSchema.pre('save', function preventMovementEdits() {

@@ -49,6 +49,13 @@ const customerSchema = new mongoose.Schema(
 customerSchema.index({ businessId: 1, status: 1, name: 1 });
 customerSchema.index({ businessId: 1, phone: 1 });
 customerSchema.index({ businessId: 1, mobile: 1 });
+// Phase 2D: opening-due lookups (dashboard, customer-due report, due
+// reminders) match businessId + openingDuePoisha > 0 on every run;
+// partial so only customers who actually carry an opening due are indexed.
+customerSchema.index(
+  { businessId: 1, openingDuePoisha: 1 },
+  { partialFilterExpression: { openingDuePoisha: { $gt: 0 } } },
+);
 
 const Customer = mongoose.models.Customer || mongoose.model('Customer', customerSchema);
 

@@ -30,15 +30,32 @@ export const openingDueByCustomer = async (businessId, { customerIds, session } 
     .session(session ?? null).lean();
   if (customers.length === 0) return new Map();
 
-  const payments = await Payment.find({
-    businessId,
-    sourceType: 'opening_due',
-    customerId: { $in: customers.map((c) => c._id) },
-  }).select('customerId amount').session(session ?? null).lean();
+  // Aggregated per customer in Mongo (Phase 2D): rows returned are bounded
+  // by the number of opening-due customers, not by payment history length.
+  const paymentQuery = Payment.aggregate([
+    {
+      $match: {
+        businessId,
+        sourceType: 'opening_due',
+        customerId: { $in: customers.map((c) => c._id) },
+      },
+    },
+    {
+      $group: {
+        _id: '$customerId',
+        total: { $sum: '$amount' },
+        invalid: { $sum: { $cond: [{ $isNumber: '$amount' }, 0, 1] } },
+      },
+    },
+  ]);
+  if (session) paymentQuery.session(session);
+  const payments = await paymentQuery;
   const paidByCustomer = new Map();
   for (const payment of payments) {
-    const key = String(payment.customerId);
-    paidByCustomer.set(key, (paidByCustomer.get(key) ?? 0) + payment.amount);
+    if (payment.invalid || !Number.isSafeInteger(payment.total)) {
+      throw new Error('Money values must be safe integers (poisha).');
+    }
+    paidByCustomer.set(String(payment._id), payment.total);
   }
 
   const result = new Map();

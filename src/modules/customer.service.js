@@ -16,7 +16,7 @@ import Payment from './payment.model.js';
 import Sale from './sale.model.js';
 import User from './user.model.js';
 import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
-import { inTransaction, normalizeIdempotencyKey } from '../kernel/index.js';
+import { inTransaction, normalizeIdempotencyKey, parseBatchIds } from '../kernel/index.js';
 import { openingDueByCustomer } from './opening-due.js';
 import { withReceivedByName, withSoldByName } from './actor-names.js';
 import { requireObjectId } from '../kernel/index.js';
@@ -151,17 +151,21 @@ export const listCustomers = async ({ businessId, status, search, page = 1, limi
     Customer.countDocuments(filter).session(session ?? null),
   ]);
   // Outstanding due per listed customer: sale due + remaining opening due.
+  // One $group aggregation over just this page's ids (bounded by the page
+  // limit), never a per-customer query.
   const ids = found.map((c) => c._id);
-  const [dueSales, openingDues] = await Promise.all([
-    ids.length ? Sale.find({ businessId: tenantId, customerId: { $in: ids }, status: { $ne: 'cancelled' }, dueAmount: { $gt: 0 } })
-      .select('customerId dueAmount').session(session ?? null).lean() : [],
+  const dueAgg = ids.length
+    ? Sale.aggregate([
+      { $match: { businessId: tenantId, customerId: { $in: ids }, status: { $ne: 'cancelled' }, dueAmount: { $gt: 0 } } },
+      { $group: { _id: '$customerId', duePoisha: { $sum: '$dueAmount' } } },
+    ])
+    : null;
+  if (dueAgg && session) dueAgg.session(session);
+  const [dueRows, openingDues] = await Promise.all([
+    dueAgg ?? [],
     openingDueByCustomer(tenantId, { customerIds: ids, session }),
   ]);
-  const saleDueByCustomer = new Map();
-  for (const sale of dueSales) {
-    const key = String(sale.customerId);
-    saleDueByCustomer.set(key, (saleDueByCustomer.get(key) ?? 0) + sale.dueAmount);
-  }
+  const saleDueByCustomer = new Map(dueRows.map((row) => [String(row._id), row.duePoisha]));
   const items = found.map((c) => {
     const opening = openingDues.get(String(c._id));
     const openingDueRemainingPoisha = opening?.openingDueRemainingPoisha ?? 0;
@@ -188,22 +192,47 @@ export const updateCustomer = async ({ businessId, actorId, customerId, name, mo
   await requireActiveBusiness(tenantId);
   await requireActor(actorId, tenantId);
   const id = requireObjectId(customerId, 'customer id');
-  const existing = await Customer.findOne({ _id: id, businessId: tenantId });
-  if (!existing) throw new NotFoundError('Customer not found.', 'CUSTOMER_NOT_FOUND');
 
-  const nextMobile = mobile !== undefined ? normalizeMobile(mobile)
-    : (phone !== undefined ? normalizeMobile(phone) : effectiveMobile(existing));
-  await assertNoDuplicateMobile(tenantId, nextMobile, { excludeId: id });
+  // Optimistic-concurrency retry: `recordOpeningDuePayment` bumps the
+  // customer document's `__v` inside its transaction to serialize
+  // payments, and a concurrent customer edit does the same via save().
+  // Either landing between this load and save() makes Mongoose throw
+  // VersionError, which used to leak as a raw 500. Reload and re-apply
+  // ONLY the requested fields against the fresh document (concurrent
+  // edits to other fields, and the opening-due ledger — which lives in
+  // Payment rows, never on this document — are preserved untouched);
+  // the duplicate-mobile check re-runs against fresh state each
+  // attempt. Exhaustion is a clean, retryable 409, never a 500.
+  const VERSION_RETRY_DELAYS_MS = [10, 25, 50];
+  for (let attempt = 0; ; attempt += 1) {
+    const existing = await Customer.findOne({ _id: id, businessId: tenantId });
+    if (!existing) throw new NotFoundError('Customer not found.', 'CUSTOMER_NOT_FOUND');
 
-  if (name !== undefined) existing.name = requireName(name);
-  if (mobile !== undefined) existing.mobile = normalizeMobile(mobile) ?? undefined;
-  if (phone !== undefined) existing.phone = normalizeMobile(phone) ?? undefined;
-  if (address !== undefined) existing.address = optionalString(address, 'address', 500);
-  if (notes !== undefined) existing.notes = optionalString(notes, 'notes', MAX);
-  if (location !== undefined) existing.location = validateLocation(location) ?? undefined;
-  if (status !== undefined) { if (status !== 'active' && status !== 'inactive') throw new ValidationError('status must be active or inactive.', 'INVALID_STATUS'); existing.status = status; }
-  await existing.save();
-  return existing;
+    const nextMobile = mobile !== undefined ? normalizeMobile(mobile)
+      : (phone !== undefined ? normalizeMobile(phone) : effectiveMobile(existing));
+    await assertNoDuplicateMobile(tenantId, nextMobile, { excludeId: id });
+
+    if (name !== undefined) existing.name = requireName(name);
+    if (mobile !== undefined) existing.mobile = normalizeMobile(mobile) ?? undefined;
+    if (phone !== undefined) existing.phone = normalizeMobile(phone) ?? undefined;
+    if (address !== undefined) existing.address = optionalString(address, 'address', 500);
+    if (notes !== undefined) existing.notes = optionalString(notes, 'notes', MAX);
+    if (location !== undefined) existing.location = validateLocation(location) ?? undefined;
+    if (status !== undefined) { if (status !== 'active' && status !== 'inactive') throw new ValidationError('status must be active or inactive.', 'INVALID_STATUS'); existing.status = status; }
+    try {
+      await existing.save();
+      return existing;
+    } catch (error) {
+      if (error?.name !== 'VersionError') throw error;
+      if (attempt >= VERSION_RETRY_DELAYS_MS.length) {
+        throw new ConflictError(
+          'This customer was updated at the same time. Please try again.',
+          'CUSTOMER_UPDATE_CONFLICT',
+        );
+      }
+      await new Promise((resolve) => { setTimeout(resolve, VERSION_RETRY_DELAYS_MS[attempt]); });
+    }
+  }
 };
 
 /** Deactivate (no destructive delete). */
@@ -212,9 +241,11 @@ export const deactivateCustomer = async ({ businessId, actorId, customerId } = {
 
 // ---------- read-only history + due ----------
 
+// Limit cap 200: the frontend pages at 50, and 200 keeps one response
+// bounded while still allowing a full batch-due lookup per page.
 const pageParams = (page, limit) => {
   const p = Number.isSafeInteger(page) ? Math.max(1, page) : 1;
-  const l = Number.isSafeInteger(limit) ? Math.min(100, Math.max(1, limit)) : 50;
+  const l = Number.isSafeInteger(limit) ? Math.min(200, Math.max(1, limit)) : 50;
   return { page: p, limit: l };
 };
 
@@ -227,7 +258,14 @@ export const getCustomerSales = async ({ businessId, customerId, page = 1, limit
     Sale.find(filter).sort({ saleDate: -1 }).skip((p - 1) * l).limit(l).session(session ?? null).lean(),
     Sale.countDocuments(filter).session(session ?? null),
   ]);
-  return { sales: await withSoldByName(items, session), page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
+  // Rows carry the customer's name/phone (already loaded above — no extra
+  // query) so clients never need a separate id→name map for sale rows.
+  const named = (await withSoldByName(items, session)).map((sale) => ({
+    ...sale,
+    customerName: customer.name ?? null,
+    customerPhone: customer.mobile ?? customer.phone ?? null,
+  }));
+  return { sales: named, page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) };
 };
 
 /** Customer payment history (append-only `Payment`; scoped; paginated; read-only). */
@@ -269,6 +307,81 @@ export const getCustomerDue = async ({ businessId, customerId, session } = {}) =
 };
 
 /**
+ * Batch form of `getCustomerDue` for a page of customers
+ * (`GET /api/customers/due/batch?ids=id1,id2,…`, max 200 ids).
+ *
+ * Returns `{ dues: [...] }` where every entry has EXACTLY the fields and
+ * calculation of the single-customer due — including that sale totals span
+ * ALL of the customer's sales (no cancelled exclusion, same as
+ * `getCustomerDue`) and opening-due remaining is clamped at 0 with
+ * `openingDuePaidPoisha = openingDuePoisha − remaining` (same derivation as
+ * opening-due.js). Entries follow input order; duplicates collapse.
+ *
+ * Tenant isolation: ids that do not belong to this business (or do not
+ * exist) are OMITTED from `dues`, never zero-filled and never an error, so
+ * a foreign id reveals nothing. Malformed ids / >200 ids are a 400
+ * (`INVALID_IDS` / `TOO_MANY_IDS`, see kernel `parseBatchIds`).
+ *
+ * Query count is bounded regardless of id count: 1 customer lookup +
+ * 1 Sale $group aggregation + 1 opening-due Payment $group aggregation
+ * (the last two run in parallel), vs up to 4 queries PER customer when
+ * calling `getCustomerDue` in a loop.
+ */
+export const getCustomerDueBatch = async ({ businessId, ids, customerIds, session } = {}) => {
+  const tenantId = requireTenant(businessId);
+  const requested = parseBatchIds(ids ?? customerIds);
+  const customers = await Customer.find({ _id: { $in: requested }, businessId: tenantId })
+    .select('openingDuePoisha').session(session ?? null).lean();
+  if (customers.length === 0) return { dues: [] };
+  const ownedIds = customers.map((c) => c._id);
+
+  const saleAgg = Sale.aggregate([
+    { $match: { businessId: tenantId, customerId: { $in: ownedIds } } },
+    {
+      $group: {
+        _id: '$customerId',
+        salesCount: { $sum: 1 },
+        salesWithDue: { $sum: { $cond: [{ $gt: ['$dueAmount', 0] }, 1, 0] } },
+        totalSoldPoisha: { $sum: '$total' },
+        totalPaidPoisha: { $sum: '$paidAmount' },
+        saleDuePoisha: { $sum: '$dueAmount' },
+      },
+    },
+  ]);
+  const openingAgg = Payment.aggregate([
+    { $match: { businessId: tenantId, sourceType: 'opening_due', customerId: { $in: ownedIds } } },
+    { $group: { _id: '$customerId', paidPoisha: { $sum: '$amount' } } },
+  ]);
+  if (session) { saleAgg.session(session); openingAgg.session(session); }
+  const [saleRows, openingRows] = await Promise.all([saleAgg, openingAgg]);
+  const saleByCustomer = new Map(saleRows.map((row) => [String(row._id), row]));
+  const openingPaidByCustomer = new Map(openingRows.map((row) => [String(row._id), row.paidPoisha]));
+  const customerById = new Map(customers.map((c) => [String(c._id), c]));
+
+  const dues = [];
+  for (const id of requested) {
+    const customer = customerById.get(String(id));
+    if (!customer) continue; // foreign / nonexistent id: omitted (see above)
+    const sales = saleByCustomer.get(String(id));
+    const openingDuePoisha = customer.openingDuePoisha ?? 0;
+    const openingDueRemainingPoisha = Math.max(0, openingDuePoisha - (openingPaidByCustomer.get(String(id)) ?? 0));
+    dues.push({
+      customerId: customer._id,
+      salesCount: sales?.salesCount ?? 0,
+      salesWithDue: sales?.salesWithDue ?? 0,
+      totalSoldPoisha: sales?.totalSoldPoisha ?? 0,
+      totalPaidPoisha: sales?.totalPaidPoisha ?? 0,
+      openingDuePoisha,
+      openingDuePaidPoisha: openingDuePoisha - openingDueRemainingPoisha,
+      openingDueRemainingPoisha,
+      // Total due = sale due + remaining আগের বাকি (same as getCustomerDue).
+      outstandingDuePoisha: (sales?.saleDuePoisha ?? 0) + openingDueRemainingPoisha,
+    });
+  }
+  return { dues };
+};
+
+/**
  * Record a payment against a customer's opening due (আগের বাকি).
  * Append-only Payment (sourceType 'opening_due'); idempotent by key;
  * never more than the remaining opening due.
@@ -289,27 +402,65 @@ export const recordOpeningDuePayment = async ({ businessId, actorId, customerId,
   const paidDate = paidAt ? new Date(paidAt) : undefined;
   if (paidDate && Number.isNaN(paidDate.getTime())) throw new ValidationError('তারিখ ঠিকভাবে দিন।', 'INVALID_DATE');
 
-  return inTransaction(async (session) => {
-    const existing = await Payment.findOne({ businessId: tenantId, idempotencyKey: key }).session(session).lean();
-    if (existing) {
-      if (existing.sourceType !== 'opening_due' || String(existing.customerId) !== String(customer._id) || existing.amount !== value) {
-        throw new ConflictError('এই payment আগেই অন্য তথ্য দিয়ে জমা হয়েছে। আবার চেষ্টা করুন।', 'IDEMPOTENCY_CONFLICT');
+  const assertReplayMatches = (existing) => {
+    if (existing.sourceType !== 'opening_due' || String(existing.customerId) !== String(customer._id) || existing.amount !== value) {
+      throw new ConflictError('এই payment আগেই অন্য তথ্য দিয়ে জমা হয়েছে। আবার চেষ্টা করুন।', 'IDEMPOTENCY_CONFLICT');
+    }
+  };
+
+  try {
+    return await inTransaction(async (session) => {
+      const existing = await Payment.findOne({ businessId: tenantId, idempotencyKey: key }).session(session).lean();
+      if (existing) {
+        assertReplayMatches(existing);
+        return { payment: existing, idempotentReplay: true };
       }
-      return { payment: existing, idempotentReplay: true };
-    }
-    const opening = (await openingDueByCustomer(tenantId, { customerIds: [customer._id], session })).get(String(customer._id));
-    const remaining = opening?.openingDueRemainingPoisha ?? 0;
-    if (remaining <= 0) throw new ValidationError('এই customer-এর আগের বাকি নেই।', 'NO_OPENING_DUE');
-    if (value > remaining) {
-      throw new ValidationError(`আগের বাকি আছে ${remaining / 100} টাকা — তার বেশি টাকা নেওয়া যাবে না।`, 'AMOUNT_EXCEEDS_OPENING_DUE');
-    }
-    const [payment] = await Payment.create([{
-      businessId: tenantId, sourceType: 'opening_due', customerId: customer._id,
-      amount: value, method, reference, note, paidAt: paidDate,
-      receivedBy: actor, idempotencyKey: key,
-    }], { session, ordered: true });
-    return { payment, idempotentReplay: false, openingDueRemainingPoisha: remaining - value };
-  });
+      // Serialize concurrent opening-due payments for this customer on the
+      // customer document itself (same pattern as sale/purchase payments,
+      // which write the Sale/Purchase doc in their transaction). Without a
+      // shared-document write, two concurrent payments with different
+      // idempotency keys both read the same remaining balance from their
+      // snapshots, both pass the check below, and over-collect — the clamp
+      // in opening-due.js then hides the excess. Bumping `__v` here makes
+      // the loser fail with a WriteConflict; `withTransaction` (kernel
+      // transaction.js) retries the whole callback on that transient error,
+      // so the retry re-reads the winner's committed payment and either
+      // replays (same key), rechecks against the reduced remaining balance
+      // and fails cleanly (different key, no longer fits), or proceeds
+      // (different key, still fits). No cached balance is stored: the
+      // Payment ledger stays the only source of truth.
+      const touched = await Customer.updateOne(
+        { _id: customer._id, businessId: tenantId },
+        { $inc: { __v: 1 } },
+        { session },
+      );
+      if (touched.matchedCount !== 1) throw new NotFoundError('Customer not found.', 'CUSTOMER_NOT_FOUND');
+      const opening = (await openingDueByCustomer(tenantId, { customerIds: [customer._id], session })).get(String(customer._id));
+      const remaining = opening?.openingDueRemainingPoisha ?? 0;
+      if (remaining <= 0) throw new ValidationError('এই customer-এর আগের বাকি নেই।', 'NO_OPENING_DUE');
+      if (value > remaining) {
+        throw new ValidationError(`আগের বাকি আছে ${remaining / 100} টাকা — তার বেশি টাকা নেওয়া যাবে না।`, 'AMOUNT_EXCEEDS_OPENING_DUE');
+      }
+      const [payment] = await Payment.create([{
+        businessId: tenantId, sourceType: 'opening_due', customerId: customer._id,
+        amount: value, method, reference, note, paidAt: paidDate,
+        receivedBy: actor, idempotencyKey: key,
+      }], { session, ordered: true });
+      return { payment, idempotentReplay: false, openingDueRemainingPoisha: remaining - value };
+    });
+  } catch (error) {
+    // Unique-index backstop (mirrors kernel runIdempotently): a concurrent
+    // same-key insert that committed outside this transaction's snapshot
+    // surfaces as 11000 instead of a WriteConflict. Reconcile it as an
+    // idempotent replay / conflict instead of leaking a raw duplicate-key
+    // error. Any other error (incl. the clean validation failures above)
+    // propagates unchanged.
+    if (error?.code !== 11000) throw error;
+    const existing = await Payment.findOne({ businessId: tenantId, idempotencyKey: key }).lean();
+    if (!existing) throw error;
+    assertReplayMatches(existing);
+    return { payment: existing, idempotentReplay: true };
+  }
 };
 
 /**

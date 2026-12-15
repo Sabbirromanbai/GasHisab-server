@@ -62,6 +62,9 @@ const businessSchema = new mongoose.Schema(
 );
 
 businessSchema.index({ slug: 1 }, { unique: true });
+// Phase 2D: scheduler scans status='active'; admin lists filter by
+// status and sort by createdAt descending.
+businessSchema.index({ status: 1, createdAt: -1 });
 
 const Business = mongoose.models.Business || mongoose.model('Business', businessSchema);
 
