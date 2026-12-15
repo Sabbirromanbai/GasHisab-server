@@ -48,11 +48,11 @@ async function buildDealerContext(businessId) {
     await Promise.all([
       Business.findById(businessId).select('name').lean(),
       Brand.find({ status: 'active', $or: [{ scope: 'shared' }, { businessId }] }).select('code nameEn nameBn').limit(50).lean(),
-      Product.find({ businessId, status: 'active' }).limit(60).lean(),
+      Product.find({ businessId, status: 'active' }).limit(30).lean(),
       Stock.find({ businessId }).lean(),
-      Customer.find({ businessId, status: 'active' }).select('name phone mobile openingDuePoisha').limit(100).lean(),
+      Customer.find({ businessId, status: 'active' }).select('name phone mobile openingDuePoisha').limit(50).lean(),
       Supplier.find({ businessId, status: 'active' }).select('name brandAuthorizations').limit(30).lean(),
-      RefillBatch.find({ businessId }).sort({ createdAt: -1 }).limit(20).lean(),
+      RefillBatch.find({ businessId }).sort({ createdAt: -1 }).limit(10).lean(),
       Subscription.findOne({ businessId }).select('status currentPeriodEnd').lean(),
       BusinessMember.find({ businessId, status: 'active' }).select('role').lean(),
       getDashboard({ businessId }).catch(() => null),
@@ -71,20 +71,29 @@ async function buildDealerContext(businessId) {
     return `${productLabel(p)} বিক্রি ${taka(p.sellingPrice)} কেনা ${taka(p.purchasePrice)} ভরা ${(st.fullQty ?? 0) + (st.newQty ?? 0)}টা খালি ${st.emptyQty ?? 0}টা`;
   }).join(' | '));
   const dueCustomers = customers.map((c) => ({ name: c.name, due: (dueBy.get(String(c._id)) ?? 0) + (c.openingDuePoisha ?? 0) }))
-    .filter((c) => c.due > 0).sort((a, b) => b.due - a.due).slice(0, 30);
+    .filter((c) => c.due > 0).sort((a, b) => b.due - a.due).slice(0, 15);
   lines.push(`Customer মোট ${customers.length} জন। বাকি আছে: ${dueCustomers.length ? dueCustomers.map((c) => `${c.name} ${taka(c.due)}`).join(', ') : 'কারো বাকি নাই'}`);
   if (suppliers.length) lines.push('Supplier/plant: ' + suppliers.map((x) => x.name + ((x.brandAuthorizations ?? []).length ? ` (${x.brandAuthorizations.map((b) => b.brand).join('/')})` : '')).join(', '));
   const pending = batches.flatMap((b) => (b.items ?? []).map((i) => ({ ...i, supplier: b.supplierName })))
     .filter((i) => (i.dispatchedQty ?? 0) > (i.receivedQty ?? 0));
-  if (pending.length) lines.push('Refill বাকি (plant-এ খালি গেছে, ভরা আসে নাই): ' + pending.slice(0, 15).map((i) => `${i.brand ?? ''} ${i.cylinderSizeKg ?? ''}kg ${i.dispatchedQty - i.receivedQty}টা`).join(', '));
+  if (pending.length) lines.push('Refill বাকি (plant-এ খালি গেছে, ভরা আসে নাই): ' + pending.slice(0, 8).map((i) => `${i.brand ?? ''} ${i.cylinderSizeKg ?? ''}kg ${i.dispatchedQty - i.receivedQty}টা`).join(', '));
   if (dash) lines.push(`আজ: বিক্রি ${taka(dash.today.sales.totalPoisha)} (${dash.today.sales.count}টা sale), নগদ ${taka(dash.today.sales.paidPoisha)}, আজকের বাকি ${taka(dash.today.sales.duePoisha)}। মোট customer বাকি ${taka(dash.customerDue.outstandingDuePoisha)}। Stock ভরা ${dash.stock.fullQty + dash.stock.newQty}টা খালি ${dash.stock.emptyQty}টা। এই মাস: আয় ${taka(dash.month.incomePoisha)}, খরচ ${taka(dash.month.expensePoisha)}, supplier-কে দেওয়া ${taka(dash.month.outflowPoisha)}, net ${taka(dash.month.netPoisha)}। Supplier কেনার বাকি ${taka(dash.supplierDue.purchaseDuePoisha)}।`);
   if (sub) lines.push(`Subscription: ${effectiveStatus(sub, new Date())}, মেয়াদ ${new Date(sub.currentPeriodEnd).toISOString().slice(0, 10)} পর্যন্ত।`);
   const roles = members.reduce((a, m) => ({ ...a, [m.role]: (a[m.role] ?? 0) + 1 }), {});
   lines.push(`Team: ${Object.entries(roles).map(([r, n]) => `${r} ${n} জন`).join(', ') || 'শুধু owner'}`);
-  return lines.join('\n').slice(0, 6000);
+  return lines.join('\n').slice(0, 3500);
 }
 
 const MAX_MESSAGE = 1000;
+const contextCache = new Map(); // businessId -> {at, text}; 60s, chat bursts reuse
+async function dealerContext(businessId) {
+  const hit = contextCache.get(businessId);
+  if (hit && Date.now() - hit.at < 60_000) return hit.text;
+  const text = await buildDealerContext(businessId);
+  contextCache.set(businessId, { at: Date.now(), text });
+  if (contextCache.size > 200) contextCache.delete(contextCache.keys().next().value);
+  return text;
+}
 const RATE_LIMIT = 20; // per business per minute
 const buckets = new Map();
 
@@ -97,63 +106,83 @@ function rateLimited(businessId) {
 }
 
 function provider() {
-  if (process.env.GEMINI_API_KEY) return { name: 'gemini', key: process.env.GEMINI_API_KEY, model: process.env.AI_MODEL || 'gemini-2.5-flash' };
+  if (process.env.GEMINI_API_KEY) return { name: 'gemini', key: process.env.GEMINI_API_KEY, model: process.env.AI_MODEL || 'gemini-2.5-flash-lite' };
   if (process.env.GROQ_API_KEY) return { name: 'groq', key: process.env.GROQ_API_KEY, model: process.env.AI_MODEL || 'llama-3.3-70b-versatile' };
   if (process.env.OPENROUTER_API_KEY) return { name: 'openrouter', key: process.env.OPENROUTER_API_KEY, model: process.env.AI_MODEL || 'meta-llama/llama-3.3-70b-instruct:free' };
   return null;
 }
 
-async function callLlm(p, messages) {
-  const signal = AbortSignal.timeout(20_000);
+async function callLlm(p, messages, shortMessages) {
   if (p.name === 'gemini') {
-    // Gemini rejects a conversation whose first turn is the model, and
-    // free-tier model names get retired — drop leading assistant turns
-    // and fall back across current flash models on 400/404/429.
-    const turns = [];
-    for (const m of messages) {
-      if (!m.content?.trim()) continue;
-      const last = turns[turns.length - 1];
-      if (last && last.role === m.role) last.content += `\n${m.content}`;
-      else turns.push({ ...m });
-    }
-    while (turns.length && turns[0].role === 'assistant') turns.shift();
-    const models = [...new Set([p.model, 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-flash-latest'])];
-    let lastStatus = 0;
-    for (const model of models) {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-        {
-          method: 'POST',
-          signal: AbortSignal.timeout(20_000),
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': p.key },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-            contents: turns.map((m) => ({
-              role: m.role === 'assistant' ? 'model' : 'user',
-              parts: [{ text: m.content }],
-            })),
-            generationConfig: { responseMimeType: 'application/json', temperature: 0.4 },
-          }),
-        },
-      );
-      if (res.ok) {
-        const data = await res.json();
-        return data?.candidates?.[0]?.content?.parts?.map((part) => part.text).join('') ?? '';
+    // Fastest model first, thinking off, small output. A timeout/5xx on one
+    // model must NOT kill the chat: fall through to the next model, then
+    // retry once with a short prompt (no history, trimmed context).
+    const clean = (msgs) => {
+      const turns = [];
+      for (const m of msgs) {
+        if (!m.content?.trim()) continue;
+        const last = turns[turns.length - 1];
+        if (last && last.role === m.role) last.content += `\n${m.content}`;
+        else turns.push({ ...m });
       }
-      lastStatus = res.status;
-      console.error(`[ai] gemini model ${model} failed: HTTP ${res.status}`, (await res.text().catch(() => '')).slice(0, 300).replace(/key=[^&\s]+/gi, 'key=***'));
-      if (res.status === 401) break; // bad key: other models won't help
+      while (turns.length && turns[0].role === 'assistant') turns.shift();
+      return turns;
+    };
+    const models = [...new Set([p.model, 'gemini-2.5-flash-lite', 'gemini-2.5-flash'])];
+    const deadline = Date.now() + 28_000;
+    let lastErr = 'gemini 0';
+    const attempts = [
+      ...models.map((model) => ({ model, turns: clean(messages) })),
+      { model: models[0], turns: clean(shortMessages ?? messages) },
+    ];
+    for (const { model, turns } of attempts) {
+      const remain = deadline - Date.now();
+      if (remain < 3000) break;
+      try {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+          {
+            method: 'POST',
+            signal: AbortSignal.timeout(Math.min(12_000, remain)),
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': p.key },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+              contents: turns.map((m) => ({
+                role: m.role === 'assistant' ? 'model' : 'user',
+                parts: [{ text: m.content }],
+              })),
+              generationConfig: {
+                responseMimeType: 'application/json',
+                temperature: 0.4,
+                maxOutputTokens: 500,
+                thinkingConfig: { thinkingBudget: 0 },
+              },
+            }),
+          },
+        );
+        if (res.ok) {
+          const data = await res.json();
+          return data?.candidates?.[0]?.content?.parts?.map((part) => part.text).join('') ?? '';
+        }
+        lastErr = `gemini ${res.status}`;
+        console.error(`[ai] gemini model ${model} failed: HTTP ${res.status}`, (await res.text().catch(() => '')).slice(0, 200));
+        if (res.status === 401 || res.status === 403) break; // bad key: retry won't help
+      } catch (e) {
+        lastErr = e?.name === 'TimeoutError' || e?.name === 'AbortError' ? 'gemini timeout' : 'gemini network';
+        console.error(`[ai] gemini model ${model} error:`, lastErr);
+      }
     }
-    throw new Error(`gemini ${lastStatus}`);
+    throw new Error(lastErr);
   }
   const base = p.name === 'groq' ? 'https://api.groq.com/openai/v1' : 'https://openrouter.ai/api/v1';
   const res = await fetch(`${base}/chat/completions`, {
     method: 'POST',
-    signal,
+    signal: AbortSignal.timeout(15_000),
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${p.key}` },
     body: JSON.stringify({
       model: p.model,
       temperature: 0.4,
+      max_tokens: 500,
       response_format: { type: 'json_object' },
       messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...messages],
     }),
@@ -179,11 +208,11 @@ export const createAiRouter = (auth) => {
     const history = Array.isArray(body.history)
       ? body.history
           .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-          .slice(-10)
-          .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_MESSAGE) }))
+          .slice(-6)
+          .map((m) => ({ role: m.role, content: m.content.slice(0, 600) }))
       : [];
     let context = '';
-    try { context = await buildDealerContext(req.auth.businessId); }
+    try { context = await dealerContext(req.auth.businessId); }
     catch (e) { console.error('[ai] context failed:', e?.message); }
     if (!context && typeof body.context === 'string') context = body.context.slice(0, 2000);
     const messages = [
@@ -191,7 +220,8 @@ export const createAiRouter = (auth) => {
       { role: 'user', content: context ? `[Dealer-এর আসল data:\n${context}]\n\nDealer বললেন: ${message}` : message },
     ];
     try {
-      const raw = await callLlm(p, messages);
+      const shortMessages = [{ role: 'user', content: context ? `[Data: ${context.slice(0, 1200)}]\nDealer: ${message}` : message }];
+      const raw = await callLlm(p, messages, shortMessages);
       let parsed;
       try {
         parsed = JSON.parse(raw);
