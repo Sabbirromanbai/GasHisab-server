@@ -39,7 +39,7 @@ function rateLimited(businessId) {
 }
 
 function provider() {
-  if (process.env.GEMINI_API_KEY) return { name: 'gemini', key: process.env.GEMINI_API_KEY, model: process.env.AI_MODEL || 'gemini-2.0-flash' };
+  if (process.env.GEMINI_API_KEY) return { name: 'gemini', key: process.env.GEMINI_API_KEY, model: process.env.AI_MODEL || 'gemini-2.5-flash' };
   if (process.env.GROQ_API_KEY) return { name: 'groq', key: process.env.GROQ_API_KEY, model: process.env.AI_MODEL || 'llama-3.3-70b-versatile' };
   if (process.env.OPENROUTER_API_KEY) return { name: 'openrouter', key: process.env.OPENROUTER_API_KEY, model: process.env.AI_MODEL || 'meta-llama/llama-3.3-70b-instruct:free' };
   return null;
@@ -48,25 +48,39 @@ function provider() {
 async function callLlm(p, messages) {
   const signal = AbortSignal.timeout(20_000);
   if (p.name === 'gemini') {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${p.model}:generateContent`,
-      {
-        method: 'POST',
-        signal,
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': p.key },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-          contents: messages.map((m) => ({
-            role: m.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: m.content }],
-          })),
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.4 },
-        }),
-      },
-    );
-    if (!res.ok) throw new Error(`gemini ${res.status}`);
-    const data = await res.json();
-    return data?.candidates?.[0]?.content?.parts?.map((part) => part.text).join('') ?? '';
+    // Gemini rejects a conversation whose first turn is the model, and
+    // free-tier model names get retired — drop leading assistant turns
+    // and fall back across current flash models on 400/404/429.
+    const turns = [...messages];
+    while (turns.length && turns[0].role === 'assistant') turns.shift();
+    const models = [...new Set([p.model, 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-flash-latest'])];
+    let lastStatus = 0;
+    for (const model of models) {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        {
+          method: 'POST',
+          signal: AbortSignal.timeout(20_000),
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': p.key },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+            contents: turns.map((m) => ({
+              role: m.role === 'assistant' ? 'model' : 'user',
+              parts: [{ text: m.content }],
+            })),
+            generationConfig: { responseMimeType: 'application/json', temperature: 0.4 },
+          }),
+        },
+      );
+      if (res.ok) {
+        const data = await res.json();
+        return data?.candidates?.[0]?.content?.parts?.map((part) => part.text).join('') ?? '';
+      }
+      lastStatus = res.status;
+      console.error(`[ai] gemini model ${model} failed: HTTP ${res.status}`);
+      if (![400, 404, 429].includes(res.status)) break;
+    }
+    throw new Error(`gemini ${lastStatus}`);
   }
   const base = p.name === 'groq' ? 'https://api.groq.com/openai/v1' : 'https://openrouter.ai/api/v1';
   const res = await fetch(`${base}/chat/completions`, {
@@ -87,7 +101,7 @@ async function callLlm(p, messages) {
 
 export const createAiRouter = (auth) => {
   const router = express.Router();
-  const tenant = withTenant(auth, ['owner', 'admin', 'staff'], { requireActiveSubscription: true });
+  const tenant = withTenant(auth, ['owner', 'admin', 'staff']); // chat only talks/proposes; saves stay subscription-gated
 
   router.post('/chat', ...tenant, async (req, res) => {
     const p = provider();
@@ -120,8 +134,9 @@ export const createAiRouter = (auth) => {
       const reply = typeof parsed.reply === 'string' && parsed.reply.trim() ? parsed.reply : 'বুঝতে পারলাম না, আবার বলুন।';
       const action = parsed.action && typeof parsed.action === 'object' ? parsed.action : null;
       return res.json({ reply, action, provider: p.name });
-    } catch {
-      // Never log the key or provider payload.
+    } catch (err) {
+      // Never log the key or provider payload — status only.
+      console.error('[ai] chat failed:', err?.message ?? 'unknown');
       return res.status(502).json({ error: 'AI_UNAVAILABLE' });
     }
   });
