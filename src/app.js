@@ -17,6 +17,7 @@ import { createWarehouseRouter } from './routes/warehouses.js';
 import { createDeliveryTripRouter } from './routes/delivery-trips.js';
 import { createAdminSubscriptionRouter, createSubscriptionRouter } from './routes/subscriptions.js';
 import { createAdminRouter } from './routes/admin.js';
+import { createAiRouter } from './routes/ai.js';
 import { createUddoktaPayClient } from './modules/uddoktapay.client.js';
 import { resolveClientIp } from './security/client-ip.js';
 import { isAllowedUnsafeRequest } from './security/request-origin.js';
@@ -101,6 +102,8 @@ export const createApp = ({ auth, config }) => {
   app.use('/api/admin', createAdminSubscriptionRouter(auth));
   // Platform Admin (super-admin only): overview, businesses, claim reviews.
   app.use('/api/admin', createAdminRouter(auth));
+  // AI assistant chat (LLM talks + proposes actions; saves stay dealer-confirmed).
+  app.use('/api/ai', createAiRouter(auth));
   // Mount additional business routes above this point; the JSON 404 and error handler must stay last.
   app.use((_req, res) => {
     res.status(404).json({ error: 'Not found.' });
