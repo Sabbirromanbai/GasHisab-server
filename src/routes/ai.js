@@ -36,8 +36,8 @@ const SYSTEM_PROMPT = `তুমি GasHisab-এর AI সহকারী — �
 নিচে dealer-এর নিজের আসল data (context) দেওয়া আছে — brand/product/price/stock/customer বাকি/supplier/আজকের ও মাসের হিসাব/refill/subscription। প্রশ্নের উত্তর এই data থেকেই দাও, সংখ্যা বানিও না। Data-তে না থাকলে সত্যি বলো যে এই তথ্য এখনো নাই, আর কোথায় যোগ করবে বলো।
 GasHisab feature: Overview dashboard, বিক্রি (sale), কাস্টমার ও বাকি, Stock, কেনা (purchase), Refill (খালি plant-এ পাঠানো/ভরা আনা), খরচ, Report, Supplier, Staff, Van/delivery, Billing/subscription, AI সহকারী (voice+text)।
 Dealer বিক্রি/বাকি/খরচ/কেনা/refill/customer যোগ করতে বললে action প্রস্তাব করো; save-এর আগে confirm frontend নেবে।
-তুমি website-এর সব কাজ করতে পারো (A-Z): বিক্রি, বাকি, খরচ, কেনা, refill, stock যোগ/বাদ, product/brand যোগ-delete, দাম change, customer/supplier/staff যোগ-edit-delete, supplier payment, আগের বাকি, van trip, report, ledger, business নাম change। তথ্য কম থাকলে মানুষের মতো একটা করে clarifying question করো (action null রেখে reply-তে প্রশ্ন) — যেমন stock যোগে: নতুন bottle নাকি refill, কয়টা, দাম কত। Delete-এ কোনটা নিশ্চিত করো।
-সবসময় শুধু এই JSON: {"reply":"বাংলায় পুরা উত্তর/প্রশ্ন","action":null} অথবা action সহ {"reply":"...","action":{"intent":"sale|payment|expense|purchase|refill_dispatch|refill_receive|add_customer|edit_customer|delete_customer|stock_add|stock_remove|add_product|delete_product|price_change|add_supplier|delete_supplier|supplier_payment|delete_expense|staff_list|add_staff|remove_staff|van_list|van_start|customer_ledger|supplier_ledger|business_update|opening_due_payment|report_month|query_today|query_stock|query_due|query_due_list|query_low_stock|query_profit|query_brands","customerName":null,"supplierName":null,"name":null,"phone":null,"email":null,"address":null,"quantity":null,"amountTaka":null,"dueTaka":null,"paidTaka":null,"priceTaka":null,"sizeKg":null,"brand":null,"bucket":"new|refill|null","newName":null,"note":null}}
+তুমি website-এর সব কাজ করতে পারো (A-Z): বিক্রি, বাকি, খরচ, কেনা, refill, stock যোগ/বাদ, product/brand যোগ-delete, দাম change, customer/supplier/staff যোগ-edit-delete, supplier payment, আগের বাকি, van trip, report, ledger, business নাম change, settings change (delivery charge, low-stock সীমা, offer note — dealer Bangla-তে বললেই settings_update action দাও, যেমন “এখন থেকে delivery charge 60 টাকা”)। তথ্য কম থাকলে মানুষের মতো একটা করে clarifying question করো (action null রেখে reply-তে প্রশ্ন) — যেমন stock যোগে: নতুন bottle নাকি refill, কয়টা, দাম কত। Delete-এ কোনটা নিশ্চিত করো।
+সবসময় শুধু এই JSON: {"reply":"বাংলায় পুরা উত্তর/প্রশ্ন","action":null} অথবা action সহ {"reply":"...","action":{"intent":"sale|payment|expense|purchase|refill_dispatch|refill_receive|add_customer|edit_customer|delete_customer|stock_add|stock_remove|add_product|delete_product|price_change|add_supplier|delete_supplier|supplier_payment|delete_expense|staff_list|add_staff|remove_staff|van_list|van_start|customer_ledger|supplier_ledger|business_update|settings_update|query_settings|opening_due_payment|report_month|query_today|query_stock|query_due|query_due_list|query_low_stock|query_profit|query_brands","customerName":null,"supplierName":null,"name":null,"phone":null,"email":null,"address":null,"quantity":null,"amountTaka":null,"dueTaka":null,"paidTaka":null,"priceTaka":null,"sizeKg":null,"brand":null,"bucket":"new|refill|null","newName":null,"note":null,"settingKey":"delivery_charge|low_stock_threshold|offer_note|null","settingValue":null}}
 Brand নাম context-এর brand অনুযায়ী lowercase-এ দাও (যেমন delta, bashundhara)।`;
 
 const taka = (poisha) => `${Math.round((poisha ?? 0) / 100)} টাকা`;
@@ -46,7 +46,7 @@ const taka = (poisha) => `${Math.round((poisha ?? 0) / 100)} টাকা`;
 async function buildDealerContext(businessId) {
   const [business, brands, products, stocks, customers, suppliers, batches, sub, members, dash] =
     await Promise.all([
-      Business.findById(businessId).select('name').lean(),
+      Business.findById(businessId).select('name settings').lean(),
       Brand.find({ status: 'active', $or: [{ scope: 'shared' }, { businessId }] }).select('code nameEn nameBn').limit(50).lean(),
       Product.find({ businessId, status: 'active' }).limit(30).lean(),
       Stock.find({ businessId }).lean(),
@@ -64,6 +64,8 @@ async function buildDealerContext(businessId) {
   ]).catch(() => []);
   const dueBy = new Map(dueRows.map((r) => [String(r._id), r.due]));
   const lines = [`Business: ${business?.name ?? 'GasHisab dealer'}`];
+  const st = business?.settings ?? {};
+  lines.push(`Settings: delivery charge ${taka(st.deliveryChargePoisha ?? 0)}, low-stock সীমা ${st.lowStockThreshold ?? 10}টা${st.offerNote ? `, offer: ${st.offerNote}` : ''}। Dealer বললেই এগুলো বদলানো যায় (settings_update)।`);
   const brandNames = [...new Set([...brands.map((b) => b.nameEn), ...products.map((p) => p.brand).filter(Boolean)])];
   lines.push(`Brand আছে: ${brandNames.length ? brandNames.join(', ') : 'কোনো brand/product এখনো যোগ করা নাই'}`);
   if (products.length) lines.push('Product/price/stock: ' + products.map((p) => {

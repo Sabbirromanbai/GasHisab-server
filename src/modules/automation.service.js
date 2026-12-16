@@ -132,7 +132,11 @@ export const buildDueWaLink = ({ phone, customerName, duePoisha }) => {
 
 // ---------- Rule 1: low stock ----------
 
-export const checkLowStock = async (business, { threshold = LOW_STOCK_THRESHOLD, now = new Date() } = {}) => {
+export const checkLowStock = async (business, { threshold, now = new Date() } = {}) => {
+  // Dealer-set threshold (AI/dashboard settings) wins over the default.
+  threshold = Number.isInteger(threshold) ? threshold
+    : Number.isInteger(business?.settings?.lowStockThreshold) ? business.settings.lowStockThreshold
+    : LOW_STOCK_THRESHOLD;
   const tenantId = tenantIdOf(business);
   const stocks = await Stock.find({ businessId: tenantId }).lean();
   // One batched product lookup for the whole tenant (was one query per

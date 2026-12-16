@@ -32,7 +32,7 @@ export const listBusinessesForUser = async (userId) => {
     _id: { $in: businessIds },
     status: 'active',
   })
-    .select('_id name slug contact address status createdAt updatedAt')
+    .select('_id name slug contact address status settings createdAt updatedAt')
     .lean();
 
   const businessMap = new Map(businesses.map((b) => [String(b._id), b]));
@@ -309,7 +309,27 @@ export const removeBusinessMember = async ({ businessId, userId, actorId }) => {
  * omitted field is left untouched. Model validators (email format, field
  * lengths) still run on save.
  */
-export const updateBusinessProfile = async ({ businessId, tenantBusinessId, name, contact, address, actorId }) => {
+const sanitizeSettings = (settings) => {
+  const patch = {};
+  if ('deliveryChargePoisha' in settings) {
+    const v = settings.deliveryChargePoisha;
+    if (!Number.isInteger(v) || v < 0 || v > 10000000) throw new ValidationError('Delivery charge must be integer poisha between 0 and 10000000.');
+    patch.deliveryChargePoisha = v;
+  }
+  if ('lowStockThreshold' in settings) {
+    const v = settings.lowStockThreshold;
+    if (!Number.isInteger(v) || v < 1 || v > 1000) throw new ValidationError('Low-stock threshold must be a whole number between 1 and 1000.');
+    patch.lowStockThreshold = v;
+  }
+  if ('offerNote' in settings) {
+    const v = typeof settings.offerNote === 'string' ? settings.offerNote.trim() : null;
+    if (v === null || v.length > 200) throw new ValidationError('Offer note must be text of at most 200 characters.');
+    patch.offerNote = v;
+  }
+  return patch;
+};
+
+export const updateBusinessProfile = async ({ businessId, tenantBusinessId, name, contact, address, settings, actorId }) => {
   const targetId = requireObjectId(businessId, 'business id');
   const actorUserId = requireObjectId(actorId, 'user id');
 
@@ -321,8 +341,15 @@ export const updateBusinessProfile = async ({ businessId, tenantBusinessId, name
     throw new NotFoundError('Business not found.', 'BUSINESS_NOT_FOUND');
   }
 
-  if (name === undefined && contact === undefined && address === undefined) {
-    throw new ValidationError('A name, contact, or address is required.');
+  if (name === undefined && contact === undefined && address === undefined && settings === undefined) {
+    throw new ValidationError('A name, contact, address, or settings is required.');
+  }
+  if (settings !== undefined && (typeof settings !== 'object' || settings === null || Array.isArray(settings))) {
+    throw new ValidationError('Settings must be an object.');
+  }
+  const settingsPatch = settings !== undefined ? sanitizeSettings(settings) : undefined;
+  if (settingsPatch !== undefined && Object.keys(settingsPatch).length === 0 && name === undefined && contact === undefined && address === undefined) {
+    throw new ValidationError('No known settings field was provided.');
   }
   if (contact !== undefined && (typeof contact !== 'object' || contact === null || Array.isArray(contact))) {
     throw new ValidationError('Contact must be an object.');
@@ -369,6 +396,10 @@ export const updateBusinessProfile = async ({ businessId, tenantBusinessId, name
         }
       }
       business.address = merged;
+    }
+
+    if (settingsPatch !== undefined) {
+      business.settings = { ...(business.settings?.toObject() ?? {}), ...settingsPatch };
     }
 
     await business.save({ session });

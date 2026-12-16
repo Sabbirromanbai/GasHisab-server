@@ -277,3 +277,54 @@ test('GET /api/businesses excludes suspended memberships', async () => {
   const body = await listRes.json();
   assert.equal(body.businesses.length, 0);
 });
+test('PATCH /api/businesses/:id updates dealer settings (AI Bangla command path)', async () => {
+  const { cookie } = await createUser('settings');
+  const createRes = await request('/api/businesses', {
+    method: 'POST',
+    cookie,
+    body: JSON.stringify({ name: 'Settings Biz', slug: 'settings-biz' }),
+  });
+  assert.equal(createRes.status, 201);
+  const biz = (await createRes.json()).business;
+
+  const patchRes = await request(`/api/businesses/${biz._id}`, {
+    method: 'PATCH',
+    cookie,
+    headers: { 'x-business-id': String(biz._id) },
+    body: JSON.stringify({ settings: { deliveryChargePoisha: 6000, lowStockThreshold: 5, offerNote: '2ta nile delivery free' } }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = (await patchRes.json()).business;
+  assert.equal(patched.settings.deliveryChargePoisha, 6000);
+  assert.equal(patched.settings.lowStockThreshold, 5);
+  assert.equal(patched.settings.offerNote, '2ta nile delivery free');
+
+  // Partial update keeps the other settings.
+  const partialRes = await request(`/api/businesses/${biz._id}`, {
+    method: 'PATCH',
+    cookie,
+    headers: { 'x-business-id': String(biz._id) },
+    body: JSON.stringify({ settings: { deliveryChargePoisha: 8000 } }),
+  });
+  assert.equal(partialRes.status, 200);
+  const partial = (await partialRes.json()).business;
+  assert.equal(partial.settings.deliveryChargePoisha, 8000);
+  assert.equal(partial.settings.lowStockThreshold, 5);
+
+  // Invalid values are rejected, never saved.
+  for (const settings of [{ deliveryChargePoisha: -1 }, { deliveryChargePoisha: 60.5 }, { lowStockThreshold: 0 }, { offerNote: 'x'.repeat(201) }]) {
+    const badRes = await request(`/api/businesses/${biz._id}`, {
+      method: 'PATCH',
+      cookie,
+      headers: { 'x-business-id': String(biz._id) },
+      body: JSON.stringify({ settings }),
+    });
+    assert.equal(badRes.status, 400);
+  }
+
+  // Settings are visible in the business list the client reads.
+  const listRes = await request('/api/businesses', { cookie });
+  assert.equal(listRes.status, 200);
+  const listed = (await listRes.json()).businesses.find((b) => String(b._id) === String(biz._id));
+  assert.equal(listed.settings.deliveryChargePoisha, 8000);
+});

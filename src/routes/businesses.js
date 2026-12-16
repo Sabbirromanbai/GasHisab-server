@@ -144,6 +144,7 @@ export const createBusinessRouter = (auth) => {
         name: body.name,
         contact: body.contact,
         address: body.address,
+        settings: body.settings,
         actorId: req.auth.userId,
       });
       return res.json({ business });

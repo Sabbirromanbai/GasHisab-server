@@ -26,6 +26,19 @@ const contactSchema = new mongoose.Schema(
   { _id: false },
 );
 
+// Dealer settings the owner can change by telling the AI assistant in
+// Bangla (or from the dashboard). Money stays integer poisha.
+const settingsSchema = new mongoose.Schema(
+  {
+    deliveryChargePoisha: { type: Number, default: 0, min: 0, max: 10000000,
+      validate: { validator: Number.isInteger, message: 'Delivery charge must be integer poisha.' } },
+    lowStockThreshold: { type: Number, default: 10, min: 1, max: 1000,
+      validate: { validator: Number.isInteger, message: 'Low-stock threshold must be a whole number.' } },
+    offerNote: { type: String, trim: true, maxlength: 200, default: '' },
+  },
+  { _id: false },
+);
+
 const businessSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, trim: true, maxlength: 120 },
@@ -57,6 +70,7 @@ const businessSchema = new mongoose.Schema(
     // Optional multi-warehouse mode. Default false = single (implicit default) warehouse; no setup required.
     // Additive; existing businesses are unaffected. No warehouse-management feature is implemented here.
     multiWarehouse: { type: Boolean, default: false, required: true },
+    settings: { type: settingsSchema, default: () => ({}) },
   },
   { timestamps: true },
 );
