@@ -130,7 +130,7 @@ async function callLlm(p, messages, shortMessages) {
       while (turns.length && turns[0].role === 'assistant') turns.shift();
       return turns;
     };
-    const models = [...new Set([p.model, 'gemini-2.5-flash-lite', 'gemini-2.5-flash'])];
+    const models = [...new Set([p.model, 'gemini-2.0-flash-lite', 'gemini-2.0-flash', 'gemini-flash-latest', 'gemini-1.5-flash'])];
     const deadline = Date.now() + 28_000;
     let lastErr = 'gemini 0';
     const attempts = [
