@@ -134,7 +134,7 @@ export const createBetterAuth = ({ db, mongoClient, config }) => {
         });
       },
     },
-    session: { expiresIn: 60 * 60 * 24 * 7, updateAge: 60 * 60 * 24 },
+    session: { expiresIn: 60 * 60 * 24 * 30, updateAge: 60 * 60 * 24 },
     databaseHooks: {
       session: {
         create: {
