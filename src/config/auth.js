@@ -174,7 +174,7 @@ export const createBetterAuth = ({ db, mongoClient, config }) => {
       enabled: true,
       storage: 'database',
       customRules: {
-        '/sign-in/email': { window: 60, max: 10 },
+        '/sign-in/email': { window: 60, max: 30 },
         // Same ceiling for the sign-up endpoint now that it can be enabled.
         '/sign-up/email': { window: 60, max: 10 },
         '/request-password-reset': { window: 60, max: 5 },
