@@ -40,6 +40,7 @@ import SubscriptionPayment from './subscription-payment.model.js';
 import Supplier from './supplier.model.js';
 import SupplierPayment from './supplier-payment.model.js';
 import User from './user.model.js';
+import { getDealerActivityProof } from './presence.service.js';
 import Warehouse from './warehouse.model.js';
 import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
 import { inTransaction, requireObjectId } from '../kernel/index.js';
@@ -301,7 +302,10 @@ export const getAdminBusinessDetail = async ({ businessId, now = new Date() } = 
     Sale.findOne({ businessId: id }).sort({ createdAt: -1 }).select('createdAt').lean(),
     StockMovement.findOne({ businessId: id }).sort({ createdAt: -1 }).select('createdAt').lean(),
   ]);
-  const lastActiveAt = [lastSale?.createdAt, lastMovement?.createdAt, business.updatedAt]
+  const proof = await getDealerActivityProof({
+    businessId: id, ownerUserId: owner?.userId, now,
+  }).catch(() => null);
+  const lastActiveAt = [proof?.lastSeenAt, lastSale?.createdAt, lastMovement?.createdAt, business.updatedAt]
     .filter(Boolean).sort((a, b) => new Date(b) - new Date(a))[0] ?? null;
   return {
     isDemo: isDemoOwner(owner),
@@ -321,6 +325,12 @@ export const getAdminBusinessDetail = async ({ businessId, now = new Date() } = 
       staffCount,
       customerCount,
       lastActiveAt,
+      online: proof?.online ?? false,
+      lastLoginAt: proof?.lastLoginAt ?? null,
+      entriesToday: proof?.entriesToday ?? 0,
+      activeDays7: proof?.activeDays7 ?? 0,
+      regular: proof?.regular ?? false,
+      last7Days: proof?.last7Days ?? [],
     },
     business: {
       businessId: String(business._id),

@@ -14,6 +14,7 @@ import {
   listAdminClaims,
   rejectClaim,
 } from '../modules/admin.service.js';
+import { getAdminLive } from '../modules/presence.service.js';
 
 /**
  * Platform Admin API (SaaS owner only).
@@ -38,6 +39,13 @@ export const createAdminRouter = (auth) => {
     try {
       const overview = await getAdminOverview({});
       return res.json(overview);
+    } catch (error) { return next(error); }
+  });
+
+  // Live presence: online now, active today, privacy-safe activity feed.
+  router.get('/live', admin, async (req, res, next) => {
+    try {
+      return res.json(await getAdminLive({}));
     } catch (error) { return next(error); }
   });
 
