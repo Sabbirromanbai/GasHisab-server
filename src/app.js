@@ -52,6 +52,16 @@ export const createApp = ({ auth, config }) => {
     if (isAllowedUnsafeRequest(req, config.allowedOrigins)) return next();
     return res.status(403).json({ error: 'Origin not allowed.' });
   });
+  // Honest password reset: without a configured mail sender the reset
+  // email cannot go out, so answer 503 instead of Better Auth's generic
+  // "check your email" — the forgot page then shows WhatsApp fallback.
+  app.post('/api/auth/request-password-reset', (req, res, next) => {
+    if (config.mail) return next();
+    return res.status(503).json({
+      error: 'Password reset email is not configured yet.',
+      code: 'MAIL_NOT_CONFIGURED',
+    });
+  });
   // Better Auth must receive the raw request before Express body parsers consume it.
   app.all('/api/auth/*splat', toNodeHandler(auth));
   app.get('/api/health', (_req, res) => {
