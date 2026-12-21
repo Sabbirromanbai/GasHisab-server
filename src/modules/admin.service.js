@@ -59,6 +59,21 @@ const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
 
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+// The shared one-click demo account. Its business is example data, kept
+// in its OWN admin section and excluded from real dealer/trial/paid/
+// revenue numbers so the platform picture is never inflated by demo.
+export const DEMO_OWNER_EMAIL = 'demo@gashisab.app';
+const isDemoOwner = (owner) => owner?.email?.toLowerCase() === DEMO_OWNER_EMAIL;
+
+const demoBusinessIds = async () => {
+  const demoUsers = await User.find({ email: DEMO_OWNER_EMAIL }).select('_id').lean();
+  if (demoUsers.length === 0) return [];
+  const members = await BusinessMember.find({
+    userId: { $in: demoUsers.map((u) => u._id) }, role: 'owner',
+  }).select('businessId').lean();
+  return members.map((m) => m.businessId);
+};
+
 const dhakaMonthStart = (date) => {
   const shifted = new Date(date.getTime() + DHAKA_OFFSET_MS);
   return new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), 1) - DHAKA_OFFSET_MS);
@@ -117,6 +132,7 @@ const businessListDto = (business, owner, subscriptionRow, now) => ({
   ownerName: owner?.name ?? null,
   ownerEmail: owner?.email ?? null,
   ownerPhone: business.contact?.phone ?? null,
+  isDemo: isDemoOwner(owner),
   createdAt: business.createdAt,
   subscription: (() => {
     const dto = subscriptionDtoFor(business, subscriptionRow, now);
@@ -135,62 +151,87 @@ export const getAdminOverview = async ({ now = new Date() } = {}) => {
   const monthStart = dhakaMonthStart(now);
   const nextMonthStart = addMonthsDhaka(monthStart, 1);
   const since30Days = new Date(now.getTime() - 30 * DAY_MS);
+  const demoIds = await demoBusinessIds();
+  const notDemo = { businessId: { $nin: demoIds } };
   const [
     totalBusinesses,
+    demoBusinesses,
     totalUsers,
     trialsActive,
     paidActive,
     expired,
     paymentsAgg,
+    paymentsTotalAgg,
     signupsLast30Days,
     recent,
+    recentDemo,
   ] = await Promise.all([
-    Business.countDocuments({ status: { $ne: 'deleted' } }),
-    User.countDocuments({}),
-    Subscription.countDocuments({ status: 'trial', currentPeriodEnd: { $gt: now } }),
-    Subscription.countDocuments({ status: 'active', currentPeriodEnd: { $gt: now } }),
-    Subscription.countDocuments({ currentPeriodEnd: { $lte: now } }),
+    Business.countDocuments({ status: { $ne: 'deleted' }, _id: { $nin: demoIds } }),
+    Business.countDocuments({ status: { $ne: 'deleted' }, _id: { $in: demoIds } }),
+    User.countDocuments({ email: { $ne: DEMO_OWNER_EMAIL } }),
+    Subscription.countDocuments({ ...notDemo, status: 'trial', currentPeriodEnd: { $gt: now } }),
+    Subscription.countDocuments({ ...notDemo, status: 'active', currentPeriodEnd: { $gt: now } }),
+    Subscription.countDocuments({ ...notDemo, currentPeriodEnd: { $lte: now } }),
     SubscriptionPayment.aggregate([
-      { $match: { status: 'completed', completedAt: { $gte: monthStart, $lt: nextMonthStart } } },
+      { $match: { ...notDemo, status: 'completed', completedAt: { $gte: monthStart, $lt: nextMonthStart } } },
       { $group: { _id: null, total: { $sum: '$amountPoisha' } } },
     ]),
-    User.countDocuments({ createdAt: { $gte: since30Days } }),
-    Business.find({ status: { $ne: 'deleted' } }).sort({ createdAt: -1 }).limit(10).lean(),
+    SubscriptionPayment.aggregate([
+      { $match: { ...notDemo, status: 'completed' } },
+      { $group: { _id: null, total: { $sum: '$amountPoisha' } } },
+    ]),
+    User.countDocuments({ email: { $ne: DEMO_OWNER_EMAIL }, createdAt: { $gte: since30Days } }),
+    Business.find({ status: { $ne: 'deleted' }, _id: { $nin: demoIds } }).sort({ createdAt: -1 }).limit(10).lean(),
+    Business.find({ status: { $ne: 'deleted' }, _id: { $in: demoIds } }).sort({ createdAt: -1 }).limit(10).lean(),
   ]);
 
-  const recentIds = recent.map((business) => business._id);
-  const [owners, subscriptions] = await Promise.all([ownersFor(recentIds), subscriptionsFor(recentIds)]);
-  const recentBusinesses = recent.map((business) => {
-    const dto = subscriptionDtoFor(business, subscriptions.get(String(business._id)), now);
-    const owner = owners.get(String(business._id));
-    return {
-      businessId: String(business._id),
-      name: business.name,
-      ownerName: owner?.name ?? null,
-      ownerEmail: owner?.email ?? null,
-      createdAt: business.createdAt,
-      subscriptionStatus: dto.status,
-      currentPeriodEnd: dto.currentPeriodEnd,
-    };
-  });
+  const toRecent = async (rows) => {
+    const ids = rows.map((b) => b._id);
+    const [owners, subscriptions] = await Promise.all([ownersFor(ids), subscriptionsFor(ids)]);
+    return rows.map((business) => {
+      const dto = subscriptionDtoFor(business, subscriptions.get(String(business._id)), now);
+      const owner = owners.get(String(business._id));
+      return {
+        businessId: String(business._id),
+        name: business.name,
+        ownerName: owner?.name ?? null,
+        ownerEmail: owner?.email ?? null,
+        ownerPhone: business.contact?.phone ?? null,
+        isDemo: isDemoOwner(owner),
+        createdAt: business.createdAt,
+        subscriptionStatus: dto.status,
+        isTrial: dto.isTrial,
+        daysLeft: dto.daysLeft,
+        currentPeriodEnd: dto.currentPeriodEnd,
+      };
+    });
+  };
+  const [recentBusinesses, demoBusinessesList] = await Promise.all([toRecent(recent), toRecent(recentDemo)]);
 
   return {
     stats: {
       totalBusinesses,
+      realBusinesses: totalBusinesses,
+      demoBusinesses,
       totalUsers,
       trialsActive,
       paidActive,
       expired,
       paymentsThisMonthPoisha: paymentsAgg[0]?.total ?? 0,
+      paymentsTotalPoisha: paymentsTotalAgg[0]?.total ?? 0,
       signupsLast30Days,
     },
     recentBusinesses,
+    demoBusinesses: demoBusinessesList,
   };
 };
 
 // ---------- businesses ----------
 
-export const listAdminBusinesses = async ({ q, status, deleted, now = new Date() } = {}) => {
+export const listAdminBusinesses = async ({ q, status, deleted, kind, now = new Date() } = {}) => {
+  if (kind !== undefined && !['real', 'demo'].includes(kind)) {
+    throw new ValidationError('Kind filter must be one of: real, demo.', 'INVALID_KIND_FILTER');
+  }
   if (status !== undefined && !['trial', 'active', 'expired', 'cancelled'].includes(status)) {
     throw new ValidationError('Status filter must be one of: trial, active, expired, cancelled.', 'INVALID_SUBSCRIPTION_STATUS');
   }
@@ -213,6 +254,10 @@ export const listAdminBusinesses = async ({ q, status, deleted, now = new Date()
       { 'contact.email': re },
       { _id: { $in: ownerMembers.map((member) => member.businessId) } },
     ];
+  }
+  if (kind !== undefined) {
+    const demoIds = await demoBusinessIds();
+    filter._id = kind === 'demo' ? { $in: demoIds } : { $nin: demoIds };
   }
   const businesses = await Business.find(filter).sort({ createdAt: -1 }).limit(500).lean();
   const ids = businesses.map((business) => business._id);
@@ -237,7 +282,46 @@ export const getAdminBusinessDetail = async ({ businessId, now = new Date() } = 
     SubscriptionPayment.find({ businessId: id }).sort({ createdAt: -1 }).limit(100).lean(),
   ]);
   const owner = owners.get(String(business._id));
+  const monthStart = dhakaMonthStart(now);
+  const [salesAgg, salesMonthAgg, stockAgg, staffCount, customerCount, lastSale, lastMovement] = await Promise.all([
+    Sale.aggregate([
+      { $match: { businessId: id, status: { $ne: 'cancelled' } } },
+      { $group: { _id: null, count: { $sum: 1 }, totalPoisha: { $sum: '$total' }, paidPoisha: { $sum: '$paidAmount' }, duePoisha: { $sum: '$dueAmount' } } },
+    ]),
+    Sale.aggregate([
+      { $match: { businessId: id, status: { $ne: 'cancelled' }, createdAt: { $gte: monthStart } } },
+      { $group: { _id: null, count: { $sum: 1 }, totalPoisha: { $sum: '$total' } } },
+    ]),
+    Stock.aggregate([
+      { $match: { businessId: id } },
+      { $group: { _id: null, fullQty: { $sum: '$fullQty' }, emptyQty: { $sum: '$emptyQty' }, damagedQty: { $sum: '$damagedQty' }, newQty: { $sum: '$newQty' } } },
+    ]),
+    BusinessMember.countDocuments({ businessId: id, role: { $ne: 'owner' }, status: 'active' }),
+    Customer.countDocuments({ businessId: id }),
+    Sale.findOne({ businessId: id }).sort({ createdAt: -1 }).select('createdAt').lean(),
+    StockMovement.findOne({ businessId: id }).sort({ createdAt: -1 }).select('createdAt').lean(),
+  ]);
+  const lastActiveAt = [lastSale?.createdAt, lastMovement?.createdAt, business.updatedAt]
+    .filter(Boolean).sort((a, b) => new Date(b) - new Date(a))[0] ?? null;
   return {
+    isDemo: isDemoOwner(owner),
+    activity: {
+      salesCount: salesAgg[0]?.count ?? 0,
+      salesTotalPoisha: salesAgg[0]?.totalPoisha ?? 0,
+      salesPaidPoisha: salesAgg[0]?.paidPoisha ?? 0,
+      salesDuePoisha: salesAgg[0]?.duePoisha ?? 0,
+      salesThisMonthCount: salesMonthAgg[0]?.count ?? 0,
+      salesThisMonthPoisha: salesMonthAgg[0]?.totalPoisha ?? 0,
+      stock: {
+        fullQty: stockAgg[0]?.fullQty ?? 0,
+        emptyQty: stockAgg[0]?.emptyQty ?? 0,
+        damagedQty: stockAgg[0]?.damagedQty ?? 0,
+        newQty: stockAgg[0]?.newQty ?? 0,
+      },
+      staffCount,
+      customerCount,
+      lastActiveAt,
+    },
     business: {
       businessId: String(business._id),
       name: business.name,

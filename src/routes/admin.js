@@ -49,6 +49,7 @@ export const createAdminRouter = (auth) => {
         q: typeof req.query.q === 'string' ? req.query.q : undefined,
         status: typeof req.query.status === 'string' ? req.query.status : undefined,
         deleted: typeof req.query.deleted === 'string' ? req.query.deleted : undefined,
+        kind: typeof req.query.kind === 'string' ? req.query.kind : undefined,
       });
       return res.json({ businesses });
     } catch (error) { return next(error); }
