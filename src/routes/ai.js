@@ -110,7 +110,7 @@ function rateLimited(businessId) {
 function providers() {
   const list = [];
   if (process.env.GEMINI_API_KEY) list.push({ name: 'gemini', key: process.env.GEMINI_API_KEY, model: process.env.AI_MODEL || 'gemini-2.0-flash-lite' });
-  if (process.env.GROQ_API_KEY) list.push({ name: 'groq', key: process.env.GROQ_API_KEY, model: 'llama-3.3-70b-versatile' });
+  if (process.env.GROQ_API_KEY) list.push({ name: 'groq', key: process.env.GROQ_API_KEY, model: 'openai/gpt-oss-120b' });
   if (process.env.OPENROUTER_API_KEY) list.push({ name: 'openrouter', key: process.env.OPENROUTER_API_KEY, model: 'meta-llama/llama-3.3-70b-instruct:free' });
   return list;
 }
