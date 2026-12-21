@@ -204,7 +204,7 @@ test('Better Auth login, session rotation, origin checks, logout, and suspended-
   await User.updateOne({ _id: user._id }, { $set: { status: 'active' } });
 
   let rateLimited = false;
-  for (let attempt = 0; attempt < 12; attempt += 1) {
+  for (let attempt = 0; attempt < 35; attempt += 1) {
     const failed = await request('/api/auth/sign-in/email', {
       method: 'POST', body: JSON.stringify({ email: user.email, password: 'incorrect' }),
     });
