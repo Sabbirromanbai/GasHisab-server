@@ -384,7 +384,35 @@ export const listCatalogEntries = async (Model, { businessId, scope, status, ses
   return Model.find(filter).sort({ nameEn: 1, createdAt: 1 }).session(session ?? null).lean();
 };
 
-export const listBrands = (opts) => listCatalogEntries(Brand, opts);
+// Bangladesh LPG brands every dealer should see without typing (shared seed,
+// idempotent upsert by code on first list; never overwrites admin edits).
+export const BD_LPG_BRANDS = [
+  ['bashundhara', 'Bashundhara', 'বসুন্ধরা'], ['jamuna', 'Jamuna', 'যমুনা'],
+  ['omera', 'Omera', 'ওমেরা'], ['totalgaz', 'Totalgaz', 'টোটালগ্যাজ'],
+  ['beximco', 'Beximco', 'বেক্সিমকো'], ['orion', 'Orion', 'ওরিয়ন'],
+  ['bm-energy', 'BM Energy', 'বিএম এনার্জি'], ['delta', 'Delta', 'ডেল্টা'],
+  ['aygaz', 'Aygaz (Ay Gas)', 'আইগ্যাস'], ['fresh', 'Fresh', 'ফ্রেশ'],
+  ['jmi', 'JMI', 'জেএমআই'], ['navana', 'Navana', 'নাভানা'],
+  ['kleenheat', 'Kleenheat', 'ক্লিনহিট'], ['petromax', 'Petromax', 'পেট্রোম্যাক্স'],
+  ['sena', 'Sena', 'সেনা'], ['globe', 'Globe', 'গ্লোব'],
+  ['dlp', 'DLP', 'ডিএলপি'], ['laugfs', 'Laugfs', 'লাফস'],
+];
+let brandsSeeded = false;
+export const ensureSharedBrands = async (session) => {
+  if (brandsSeeded) return;
+  await Brand.bulkWrite(BD_LPG_BRANDS.map(([code, nameEn, nameBn]) => ({
+    updateOne: {
+      filter: { scope: 'shared', code },
+      update: { $setOnInsert: { scope: 'shared', businessId: null, code, nameEn, nameBn, status: 'active' } },
+      upsert: true,
+    },
+  })), { session: session ?? undefined });
+  brandsSeeded = true;
+};
+export const listBrands = async (opts) => {
+  await ensureSharedBrands(opts?.session);
+  return listCatalogEntries(Brand, opts);
+};
 export const listCylinderSizes = (opts) => listCatalogEntries(CylinderSize, opts);
 
 /** Get a shared or owned entry; cross-business custom reads as not-found. */
