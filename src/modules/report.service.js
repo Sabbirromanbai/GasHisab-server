@@ -885,3 +885,127 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
     cylinderQty: sumPoisha([stockTotals.fullQty, stockTotals.emptyQty, stockTotals.damagedQty, stockTotals.rejectedQty, stockTotals.newQty]),
   } };
 };
+
+// ---------- monthly complete hisab (পুরো মাসের হিসাব) ----------
+
+/**
+ * One Dhaka calendar month, complete: cylinder counts (total / full
+ * refill / new / empty returned), brand-wise sales, daily table,
+ * due collection (Payment ledger), expenses and estimated profit
+ * (margin vs current product purchasePrice, same definition as
+ * automation.service, minus posted expenses). Sales counted by
+ * saleDate, collections by paidAt ?? createdAt, expenses by
+ * expenseDate. Cancelled sales / voided expenses excluded.
+ */
+export const parseMonthParam = (month) => {
+  let year; let monthIndex;
+  if (month === undefined || month === null || month === '') {
+    const shifted = new Date(Date.now() + DHAKA_OFFSET_MS);
+    year = shifted.getUTCFullYear(); monthIndex = shifted.getUTCMonth();
+  } else {
+    const match = typeof month === 'string' ? /^(\d{4})-(\d{2})$/.exec(month.trim()) : null;
+    if (!match || Number(match[2]) < 1 || Number(match[2]) > 12) {
+      throw new ValidationError('Month YYYY-MM আকারে দিন।', 'INVALID_MONTH');
+    }
+    year = Number(match[1]); monthIndex = Number(match[2]) - 1;
+  }
+  const start = new Date(Date.UTC(year, monthIndex, 1) - DHAKA_OFFSET_MS);
+  const end = new Date(Date.UTC(year, monthIndex + 1, 1) - DHAKA_OFFSET_MS);
+  const daysInMonth = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
+  return { year, monthIndex, start, end, daysInMonth, key: `${year}-${String(monthIndex + 1).padStart(2, '0')}` };
+};
+
+const dhakaDayOf = (instant) => new Date(new Date(instant).getTime() + DHAKA_OFFSET_MS).getUTCDate();
+
+export const summariseMonthlySales = (sales, costByProduct = new Map()) => {
+  const brands = new Map();
+  const totals = {
+    salesCount: 0, salesAmountPoisha: 0, paidOnSalesPoisha: 0, newDuePoisha: 0,
+    cylinderQty: 0, fullRefillQty: 0, newCylinderQty: 0, emptyReturnedQty: 0,
+    accessoryQty: 0, marginPoisha: 0,
+  };
+  for (const sale of sales) {
+    totals.salesCount += 1;
+    totals.salesAmountPoisha += sale.total ?? 0;
+    totals.paidOnSalesPoisha += sale.paidAmount ?? 0;
+    totals.newDuePoisha += sale.dueAmount ?? 0;
+    for (const item of sale.items ?? []) {
+      const qty = item.quantity ?? 0;
+      const line = item.lineTotal ?? qty * (item.unitPrice ?? 0);
+      const cost = costByProduct.get(String(item.productId));
+      if (Number.isSafeInteger(cost)) totals.marginPoisha += line - cost * qty;
+      if (item.kind === 'accessory') { totals.accessoryQty += qty; continue; }
+      totals.cylinderQty += qty;
+      if (item.source === 'refill') totals.fullRefillQty += qty; else totals.newCylinderQty += qty;
+      totals.emptyReturnedQty += item.returnedEmptyQty ?? 0;
+      const brand = (item.brand ?? '').trim() || 'অন্যান্য';
+      const entry = brands.get(brand) ?? { brand, cylinderQty: 0, fullRefillQty: 0, newCylinderQty: 0, emptyReturnedQty: 0, amountPoisha: 0, sizes: new Map() };
+      entry.cylinderQty += qty;
+      if (item.source === 'refill') entry.fullRefillQty += qty; else entry.newCylinderQty += qty;
+      entry.emptyReturnedQty += item.returnedEmptyQty ?? 0;
+      entry.amountPoisha += line;
+      const sizeKey = String(item.cylinderSizeKg ?? '');
+      const size = entry.sizes.get(sizeKey) ?? { sizeKg: item.cylinderSizeKg ?? null, cylinderQty: 0, amountPoisha: 0 };
+      size.cylinderQty += qty; size.amountPoisha += line;
+      entry.sizes.set(sizeKey, size);
+      brands.set(brand, entry);
+    }
+  }
+  const brandRows = [...brands.values()]
+    .map((b) => ({ ...b, sizes: [...b.sizes.values()].sort((a, z) => (a.sizeKg ?? 0) - (z.sizeKg ?? 0)) }))
+    .sort((a, z) => z.cylinderQty - a.cylinderQty || z.amountPoisha - a.amountPoisha);
+  return { totals, brands: brandRows };
+};
+
+export const getMonthlyReport = async ({ businessId, month, session } = {}) => {
+  const tenantId = requireTenant(businessId);
+  const m = parseMonthParam(month);
+  const window = { $gte: m.start, $lt: m.end };
+  const [sales, payments, expenses] = await Promise.all([
+    Sale.find({ businessId: tenantId, status: { $ne: 'cancelled' }, saleDate: window })
+      .select('total paidAmount dueAmount saleDate items').session(session ?? null).lean(),
+    Payment.find({ businessId: tenantId, ...effectiveInRange(m) })
+      .select('amount paidAt createdAt').session(session ?? null).lean(),
+    Expense.find({ businessId: tenantId, status: 'posted', expenseDate: window })
+      .select('amountPoisha expenseDate').session(session ?? null).lean(),
+  ]);
+  const productIds = [...new Set(sales.flatMap((s) => (s.items ?? []).map((i) => String(i.productId))))];
+  const products = productIds.length
+    ? await Product.find({ businessId: tenantId, _id: { $in: productIds } }).select('purchasePrice').session(session ?? null).lean()
+    : [];
+  const costByProduct = new Map(products.map((p) => [String(p._id), p.purchasePrice]));
+  const { totals, brands } = summariseMonthlySales(sales, costByProduct);
+
+  const days = Array.from({ length: m.daysInMonth }, (_, i) => ({
+    date: `${m.key}-${String(i + 1).padStart(2, '0')}`, day: i + 1,
+    salesCount: 0, cylinderQty: 0, emptyReturnedQty: 0,
+    salesAmountPoisha: 0, collectedPoisha: 0, expensePoisha: 0,
+  }));
+  for (const sale of sales) {
+    const d = days[dhakaDayOf(sale.saleDate) - 1]; if (!d) continue;
+    d.salesCount += 1; d.salesAmountPoisha += sale.total ?? 0;
+    for (const item of sale.items ?? []) {
+      if (item.kind === 'accessory') continue;
+      d.cylinderQty += item.quantity ?? 0;
+      d.emptyReturnedQty += item.returnedEmptyQty ?? 0;
+    }
+  }
+  let collectedPoisha = 0;
+  for (const p of payments) {
+    collectedPoisha += p.amount ?? 0;
+    const d = days[dhakaDayOf(p.paidAt ?? p.createdAt) - 1];
+    if (d) d.collectedPoisha += p.amount ?? 0;
+  }
+  let expensePoisha = 0;
+  for (const e of expenses) {
+    expensePoisha += e.amountPoisha ?? 0;
+    const d = days[dhakaDayOf(e.expenseDate) - 1];
+    if (d) d.expensePoisha += e.amountPoisha ?? 0;
+  }
+  const estimatedProfitPoisha = totals.marginPoisha - expensePoisha;
+  for (const v of [totals.salesAmountPoisha, collectedPoisha, expensePoisha, estimatedProfitPoisha]) assertSafeTotal(v);
+  return {
+    month: m.key, days, brands,
+    totals: { ...totals, collectedPoisha, expensePoisha, estimatedProfitPoisha },
+  };
+};

@@ -1,6 +1,6 @@
 import express from 'express';
 import { withTenant } from '../auth/middleware.js';
-import { getDashboard, getReport } from '../modules/report.service.js';
+import { getDashboard, getMonthlyReport, getReport } from '../modules/report.service.js';
 
 /**
  * Tenant-secure Dashboard & Reports API (/api/reports). READ-ONLY.
@@ -17,6 +17,18 @@ export const createReportRouter = (auth) => {
   router.get('/dashboard', ...tenant, async (req, res, next) => {
     try {
       return res.json({ dashboard: await getDashboard({ businessId: req.auth.businessId }) });
+    } catch (error) { return next(error); }
+  });
+
+  // GET /api/reports/monthly?month=YYYY-MM — পুরো মাসের complete hisab
+  // (cylinder/brand/daily/due aday/khoroch/profit). Before /:type.
+  router.get('/monthly', ...tenant, async (req, res, next) => {
+    try {
+      const monthly = await getMonthlyReport({
+        businessId: req.auth.businessId,
+        month: typeof req.query.month === 'string' ? req.query.month : undefined,
+      });
+      return res.json({ monthly });
     } catch (error) { return next(error); }
   });
 

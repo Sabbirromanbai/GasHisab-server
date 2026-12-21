@@ -33,7 +33,7 @@ import Payment from './payment.model.js';
 import Sale from './sale.model.js';
 import User from './user.model.js';
 import { assertActiveOwner } from './business.service.js';
-import { dhakaDayRange } from './report.service.js';
+import { dhakaDayRange, summariseMonthlySales } from './report.service.js';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../errors.js';
 import { inTransaction, requireObjectId } from '../kernel/index.js';
 
@@ -411,7 +411,7 @@ export const getStaffMonthly = async ({ businessId, userId, month } = {}) => {
       createdBy: staffUserId,
       status: { $ne: 'cancelled' },
       createdAt: window,
-    }).select('total createdAt').lean(),
+    }).select('total createdAt items').lean(),
     Payment.find({
       businessId: tenantId,
       receivedBy: staffUserId,
@@ -425,6 +425,8 @@ export const getStaffMonthly = async ({ businessId, userId, month } = {}) => {
     salesCount: 0,
     salesAmountPoisha: 0,
     collectedPoisha: 0,
+    cylinderQty: 0,
+    emptyReturnedQty: 0,
   }));
   const dayOf = (instant) => new Date(new Date(instant).getTime() + offsetMs).getUTCDate();
   for (const sale of sales) {
@@ -432,6 +434,11 @@ export const getStaffMonthly = async ({ businessId, userId, month } = {}) => {
     if (!entry) continue;
     entry.salesCount += 1;
     entry.salesAmountPoisha += sale.total;
+    for (const item of sale.items ?? []) {
+      if (item.kind === 'accessory') continue;
+      entry.cylinderQty += item.quantity ?? 0;
+      entry.emptyReturnedQty += item.returnedEmptyQty ?? 0;
+    }
   }
   for (const payment of payments) {
     const entry = days[dayOf(payment.createdAt) - 1];
@@ -443,10 +450,21 @@ export const getStaffMonthly = async ({ businessId, userId, month } = {}) => {
     collectedPoisha: sum.collectedPoisha + day.collectedPoisha,
   }), { salesCount: 0, salesAmountPoisha: 0, collectedPoisha: 0 });
 
+  // Cylinder + brand breakdown of the same month (কোন ব্র্যান্ড কয়টা).
+  const summary = summariseMonthlySales(sales);
+
   return {
     userId: staffUserId,
     month: `${year}-${String(monthIndex + 1).padStart(2, '0')}`,
     days,
-    totals,
+    brands: summary.brands,
+    totals: {
+      ...totals,
+      cylinderQty: summary.totals.cylinderQty,
+      fullRefillQty: summary.totals.fullRefillQty,
+      newCylinderQty: summary.totals.newCylinderQty,
+      emptyReturnedQty: summary.totals.emptyReturnedQty,
+      accessoryQty: summary.totals.accessoryQty,
+    },
   };
 };

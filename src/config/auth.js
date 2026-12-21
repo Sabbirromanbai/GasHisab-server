@@ -1,6 +1,7 @@
 import { betterAuth } from 'better-auth';
 import { mongodbAdapter } from '@better-auth/mongo-adapter';
 import mongoose from 'mongoose';
+import { sendPasswordResetMail } from '../modules/mail.service.js';
 
 const parseOrigin = (value, name) => {
   let url;
@@ -69,7 +70,17 @@ export const createAuthConfig = (env = process.env) => {
     }
     uddoktapay = { apiUrl: uddoktapayUrlRaw.replace(/\/+$/, ''), apiKey: uddoktapayKeyRaw };
   }
+  // Password-reset email via Resend: both values or neither (same
+  // fail-closed pair rule as UddoktaPay). Absent = reset email honestly
+  // unavailable; the forgot-password page falls back to WhatsApp.
+  const resendKeyRaw = env.RESEND_API_KEY?.trim();
+  const mailFromRaw = env.MAIL_FROM?.trim();
+  if (Boolean(resendKeyRaw) !== Boolean(mailFromRaw)) {
+    throw new Error('RESEND_API_KEY and MAIL_FROM must be set together.');
+  }
+  const mail = resendKeyRaw ? { apiKey: resendKeyRaw, from: mailFromRaw } : null;
   return {
+    mail,
     secret,
     baseURL,
     allowedOrigins,
@@ -111,6 +122,17 @@ export const createBetterAuth = ({ db, mongoClient, config }) => {
       disableSignUp: config.signUpEnabled !== true,
       minPasswordLength: 12,
       maxPasswordLength: 128,
+      // Direct password reset: dealer enters email on /forgot-password,
+      // Better Auth emails a 1-hour reset link to /reset-password.
+      resetPasswordTokenExpiresIn: 60 * 60,
+      sendResetPassword: async ({ user, url }) => {
+        await sendPasswordResetMail({
+          mail: config.mail,
+          to: user.email,
+          name: user.name,
+          url,
+        });
+      },
     },
     session: { expiresIn: 60 * 60 * 24 * 7, updateAge: 60 * 60 * 24 },
     databaseHooks: {
@@ -155,6 +177,8 @@ export const createBetterAuth = ({ db, mongoClient, config }) => {
         '/sign-in/email': { window: 60, max: 10 },
         // Same ceiling for the sign-up endpoint now that it can be enabled.
         '/sign-up/email': { window: 60, max: 10 },
+        '/request-password-reset': { window: 60, max: 5 },
+        '/reset-password': { window: 60, max: 10 },
       },
     },
     advanced: {
