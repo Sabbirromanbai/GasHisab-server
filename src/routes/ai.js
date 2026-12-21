@@ -107,11 +107,12 @@ function rateLimited(businessId) {
   return bucket.length > RATE_LIMIT;
 }
 
-function provider() {
-  if (process.env.GEMINI_API_KEY) return { name: 'gemini', key: process.env.GEMINI_API_KEY, model: process.env.AI_MODEL || 'gemini-2.5-flash-lite' };
-  if (process.env.GROQ_API_KEY) return { name: 'groq', key: process.env.GROQ_API_KEY, model: process.env.AI_MODEL || 'llama-3.3-70b-versatile' };
-  if (process.env.OPENROUTER_API_KEY) return { name: 'openrouter', key: process.env.OPENROUTER_API_KEY, model: process.env.AI_MODEL || 'meta-llama/llama-3.3-70b-instruct:free' };
-  return null;
+function providers() {
+  const list = [];
+  if (process.env.GEMINI_API_KEY) list.push({ name: 'gemini', key: process.env.GEMINI_API_KEY, model: process.env.AI_MODEL || 'gemini-2.0-flash-lite' });
+  if (process.env.GROQ_API_KEY) list.push({ name: 'groq', key: process.env.GROQ_API_KEY, model: 'llama-3.3-70b-versatile' });
+  if (process.env.OPENROUTER_API_KEY) list.push({ name: 'openrouter', key: process.env.OPENROUTER_API_KEY, model: 'meta-llama/llama-3.3-70b-instruct:free' });
+  return list;
 }
 
 async function callLlm(p, messages, shortMessages) {
@@ -199,8 +200,8 @@ export const createAiRouter = (auth) => {
   const tenant = withTenant(auth, ['owner', 'admin', 'staff']); // chat only talks/proposes; saves stay subscription-gated
 
   router.post('/chat', ...tenant, async (req, res) => {
-    const p = provider();
-    if (!p) return res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
+    const chain = providers();
+    if (chain.length === 0) return res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
     if (rateLimited(req.auth.businessId)) {
       return res.status(429).json({ error: 'একটু ধীরে বলুন, এক মিনিট পর আবার চেষ্টা করুন।' });
     }
@@ -223,7 +224,21 @@ export const createAiRouter = (auth) => {
     ];
     try {
       const shortMessages = [{ role: 'user', content: context ? `[Data: ${context.slice(0, 1200)}]\nDealer: ${message}` : message }];
-      const raw = await callLlm(p, messages, shortMessages);
+      let raw = null;
+      let usedProvider = null;
+      let lastErr = null;
+      for (const p of chain) {
+        try {
+          raw = await callLlm(p, messages, shortMessages);
+          usedProvider = p.name;
+          break;
+        } catch (e) {
+          lastErr = e;
+          console.error(`[ai] provider ${p.name} failed:`, e?.message ?? 'unknown');
+        }
+      }
+      if (raw === null) throw lastErr ?? new Error('AI_UNAVAILABLE');
+      const p = { name: usedProvider };
       let parsed;
       try {
         parsed = JSON.parse(raw);
