@@ -367,3 +367,86 @@ export const getMyToday = async ({ businessId, userId } = {}) => {
   const totals = await todayTotalsByUser(tenantId, [ownId]);
   return { userId: ownId, ...totals.get(String(ownId)) };
 };
+
+/**
+ * One staff member's full-month daily hisab (owner): every calendar
+ * day of the Dhaka month with sales count, sales taka and collections,
+ * plus the month total. `month` is "YYYY-MM"; omitted = current Dhaka
+ * month. Counted by createdAt like the today numbers, cancelled sales
+ * excluded. Only a staff member of THIS business answers — anyone else
+ * is STAFF_NOT_FOUND, never another tenant's numbers.
+ */
+export const getStaffMonthly = async ({ businessId, userId, month } = {}) => {
+  const tenantId = requireObjectId(businessId, 'business id');
+  const staffUserId = requireObjectId(userId, 'user id');
+
+  let year;
+  let monthIndex;
+  if (month === undefined || month === null || month === '') {
+    const shifted = new Date(Date.now() + 6 * 60 * 60 * 1000);
+    year = shifted.getUTCFullYear();
+    monthIndex = shifted.getUTCMonth();
+  } else {
+    const match = typeof month === 'string' ? /^(\d{4})-(\d{2})$/.exec(month.trim()) : null;
+    if (!match || Number(match[2]) < 1 || Number(match[2]) > 12) {
+      throw new ValidationError('Month YYYY-MM আকারে দিন।', 'INVALID_MONTH');
+    }
+    year = Number(match[1]);
+    monthIndex = Number(match[2]) - 1;
+  }
+  const offsetMs = 6 * 60 * 60 * 1000;
+  const start = new Date(Date.UTC(year, monthIndex, 1) - offsetMs);
+  const end = new Date(Date.UTC(year, monthIndex + 1, 1) - offsetMs);
+  const daysInMonth = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
+
+  const membership = await BusinessMember.findOne({
+    businessId: tenantId, userId: staffUserId, role: 'staff',
+  }).select('_id').lean();
+  if (!membership) throw new NotFoundError('Staff পাওয়া যায়নি।', 'STAFF_NOT_FOUND');
+
+  const window = { $gte: start, $lt: end };
+  const [sales, payments] = await Promise.all([
+    Sale.find({
+      businessId: tenantId,
+      createdBy: staffUserId,
+      status: { $ne: 'cancelled' },
+      createdAt: window,
+    }).select('total createdAt').lean(),
+    Payment.find({
+      businessId: tenantId,
+      receivedBy: staffUserId,
+      createdAt: window,
+    }).select('amount createdAt').lean(),
+  ]);
+
+  const days = Array.from({ length: daysInMonth }, (_, i) => ({
+    date: `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(i + 1).padStart(2, '0')}`,
+    day: i + 1,
+    salesCount: 0,
+    salesAmountPoisha: 0,
+    collectedPoisha: 0,
+  }));
+  const dayOf = (instant) => new Date(new Date(instant).getTime() + offsetMs).getUTCDate();
+  for (const sale of sales) {
+    const entry = days[dayOf(sale.createdAt) - 1];
+    if (!entry) continue;
+    entry.salesCount += 1;
+    entry.salesAmountPoisha += sale.total;
+  }
+  for (const payment of payments) {
+    const entry = days[dayOf(payment.createdAt) - 1];
+    if (entry) entry.collectedPoisha += payment.amount;
+  }
+  const totals = days.reduce((sum, day) => ({
+    salesCount: sum.salesCount + day.salesCount,
+    salesAmountPoisha: sum.salesAmountPoisha + day.salesAmountPoisha,
+    collectedPoisha: sum.collectedPoisha + day.collectedPoisha,
+  }), { salesCount: 0, salesAmountPoisha: 0, collectedPoisha: 0 });
+
+  return {
+    userId: staffUserId,
+    month: `${year}-${String(monthIndex + 1).padStart(2, '0')}`,
+    days,
+    totals,
+  };
+};

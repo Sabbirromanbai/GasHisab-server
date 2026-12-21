@@ -10,6 +10,7 @@ import {
 import {
   createStaffAccount,
   getMyToday,
+  getStaffMonthly,
   listStaff,
   listStaffActivity,
   resetStaffPassword,
@@ -109,6 +110,21 @@ export const createBusinessRouter = (auth) => {
     try {
       const today = await getMyToday({ businessId: req.auth.businessId, userId: req.auth.userId });
       return res.json({ today });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  // GET /api/businesses/staff/:userId/monthly?month=YYYY-MM — owner:
+  // one staff member's full-month daily hisab (sales + collections).
+  router.get('/staff/:userId/monthly', ...withTenant(auth, ['owner']), async (req, res, next) => {
+    try {
+      const monthly = await getStaffMonthly({
+        businessId: req.auth.businessId,
+        userId: req.params.userId,
+        month: typeof req.query.month === 'string' ? req.query.month : undefined,
+      });
+      return res.json({ monthly });
     } catch (error) {
       return next(error);
     }

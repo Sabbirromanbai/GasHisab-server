@@ -388,6 +388,31 @@ test('owner activity shows staff sale + collections, filterable by userId', asyn
   assert.equal((await ownerOnly.json()).activity.length, 0);
 });
 
+test('owner monthly hisab shows every day of the month + totals', async () => {
+  const res = await request(`/api/businesses/staff/${staffId}/monthly`, { cookie: owner.cookie, headers });
+  assert.equal(res.status, 200);
+  const monthly = (await res.json()).monthly;
+  assert.match(monthly.month, /^\d{4}-\d{2}$/);
+  assert.ok(monthly.days.length >= 28 && monthly.days.length <= 31);
+  assert.equal(monthly.totals.salesCount, 1);
+  assert.equal(monthly.totals.salesAmountPoisha, 300000);
+  assert.equal(monthly.totals.collectedPoisha, 120000);
+  const active = monthly.days.filter((d) => d.salesCount > 0);
+  assert.equal(active.length, 1);
+  assert.equal(active[0].collectedPoisha, 120000);
+
+  const empty = await request(`/api/businesses/staff/${staffId}/monthly?month=2020-01`, { cookie: owner.cookie, headers });
+  assert.equal(empty.status, 200);
+  const emptyMonthly = (await empty.json()).monthly;
+  assert.equal(emptyMonthly.days.length, 31);
+  assert.equal(emptyMonthly.totals.salesCount, 0);
+
+  const bad = await request(`/api/businesses/staff/${staffId}/monthly?month=2026-13`, { cookie: owner.cookie, headers });
+  assert.equal(bad.status, 400);
+  const notStaff = await request(`/api/businesses/staff/${owner.user._id}/monthly`, { cookie: owner.cookie, headers });
+  assert.equal(notStaff.status, 404);
+});
+
 test('owner resets staff password: old password + old session die, new works', async () => {
   // P0 regression: reset follows the same 12-128 policy; an 11-char
   // reset is rejected and the current password keeps working.
