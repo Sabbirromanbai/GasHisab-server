@@ -46,7 +46,7 @@ import Product from './product.model.js';
 import Supplier from './supplier.model.js';
 import { productLabel } from './product-label.js';
 import { openingDueByCustomer } from './opening-due.js';
-import { withSoldByName } from './actor-names.js';
+import { withSoldByName, withCreatedByName } from './actor-names.js';
 import Payment from './payment.model.js';
 import Purchase from './purchase.model.js';
 import RefillBatch from './refill-batch.model.js';
@@ -816,9 +816,21 @@ export const getReport = async ({ businessId, type, from, to, page = 1, limit = 
         .select('kind brand cylinderSizeKg nameEn nameBn').session(session ?? null).lean()
       : [];
     const productById = new Map(products.map((prod) => [String(prod._id), prod]));
-    const items = rows.map((r) => {
+    const withBalance = await Promise.all(rows.map(async (r) => {
+      const [prior] = await StockMovement.aggregate([
+        { $match: { businessId: tenantId, productId: r.productId, stockBucket: r.stockBucket,
+          $or: [{ createdAt: { $lt: r.createdAt } }, { createdAt: r.createdAt, _id: { $lt: r._id } }] } },
+        { $group: { _id: null, net: { $sum: { $cond: [{ $eq: ['$direction', 'in'] }, '$quantity', { $multiply: [-1, '$quantity'] }] } } } },
+      ]).session(session ?? null);
+      const balanceBefore = prior?.net ?? 0;
+      const delta = r.direction === 'in' ? r.quantity : -r.quantity;
+      return { ...r, balanceBefore, balanceAfter: balanceBefore + delta };
+    }));
+    const named = await withCreatedByName(withBalance, session);
+    const items = named.map((r) => {
       const product = productById.get(String(r.productId));
-      return { ...r, productName: productLabel(product), productKind: product?.kind ?? null };
+      return { ...r, productName: productLabel(product), productKind: product?.kind ?? null,
+        brand: product?.brand ?? null, cylinderSizeKg: product?.cylinderSizeKg ?? null };
     });
     return { ...base, ...pageMeta(total, p, l), items, totals: {
       count: totals.count,

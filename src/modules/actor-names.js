@@ -36,3 +36,9 @@ export const withReceivedByName = async (payments, session) => {
     receivedByName: payment.receivedBy ? (names.get(String(payment.receivedBy)) ?? null) : null,
   }));
 };
+
+/** Add `createdByName` (actor's name) to lean rows with createdBy. */
+export const withCreatedByName = async (rows, session) => {
+  const names = await nameMapFor(rows.map((row) => row.createdBy), session);
+  return rows.map((row) => ({ ...row, createdByName: row.createdBy ? (names.get(String(row.createdBy)) ?? null) : null }));
+};
