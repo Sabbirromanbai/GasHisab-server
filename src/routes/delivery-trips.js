@@ -1,5 +1,5 @@
 import express from 'express';
-import { withTenant } from '../auth/middleware.js';
+import { blockDemo, withTenant } from '../auth/middleware.js';
 import { normalizeIdempotencyKey, requireObjectId } from '../kernel/index.js';
 import { cancelTrip, closeTrip, listTrips, startTrip } from '../modules/delivery-trip.service.js';
 
@@ -63,7 +63,7 @@ export const createDeliveryTripRouter = (auth) => {
     } catch (error) { return next(error); }
   });
 
-  router.post('/:id/cancel', ...tenant, async (req, res, next) => {
+  router.post('/:id/cancel', ...tenant, blockDemo, async (req, res, next) => {
     try {
       const result = await cancelTrip({ ...ctx(req), tripId: requireObjectId(req.params.id, 'trip id') });
       return res.json(result);

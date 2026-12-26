@@ -1,5 +1,5 @@
 import express from 'express';
-import { requirePlatformAdmin, withTenant } from '../auth/middleware.js';
+import { blockDemo, requirePlatformAdmin, withTenant } from '../auth/middleware.js';
 import { requireObjectId } from '../kernel/index.js';
 import {
   adminExtendSubscription,
@@ -57,7 +57,7 @@ export const createSubscriptionRouter = (auth, { gateway, checkoutUrls } = {}) =
 
   // Start a hosted checkout. Amount is priced server-side from the plan
   // config; the client's `months` only selects the duration.
-  router.post('/checkout', ...tenantWrite, async (req, res, next) => {
+  router.post('/checkout', ...tenantWrite, blockDemo, async (req, res, next) => {
     try {
       const body = bodyOf(req);
       const result = await startCheckout({
@@ -75,7 +75,7 @@ export const createSubscriptionRouter = (auth, { gateway, checkoutUrls } = {}) =
   // write). A dealer can NEVER cancel directly: this only records a
   // pending request; the subscription itself is untouched until a
   // super-admin approves the request under /api/admin.
-  router.post('/cancel-request', ...tenantWrite, async (req, res, next) => {
+  router.post('/cancel-request', ...tenantWrite, blockDemo, async (req, res, next) => {
     try {
       const subscription = await requestSubscriptionCancellation({
         businessId: req.auth.businessId,
@@ -87,7 +87,7 @@ export const createSubscriptionRouter = (auth, { gateway, checkoutUrls } = {}) =
   });
 
   // Withdraw a pending cancellation request (owner/admin write).
-  router.post('/cancel-request/withdraw', ...tenantWrite, async (req, res, next) => {
+  router.post('/cancel-request/withdraw', ...tenantWrite, blockDemo, async (req, res, next) => {
     try {
       const subscription = await withdrawSubscriptionCancellation({
         businessId: req.auth.businessId,
@@ -101,7 +101,7 @@ export const createSubscriptionRouter = (auth, { gateway, checkoutUrls } = {}) =
   // bKash/Nagad/Rocket number directly). Owner/admin write; the amount is
   // priced server-side and nothing extends until a super-admin approves
   // the claim under /api/admin/claims.
-  router.post('/claims', ...tenantWrite, async (req, res, next) => {
+  router.post('/claims', ...tenantWrite, blockDemo, async (req, res, next) => {
     try {
       const body = bodyOf(req);
       const result = await createPaymentClaim({

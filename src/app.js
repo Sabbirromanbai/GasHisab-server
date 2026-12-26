@@ -22,11 +22,18 @@ import { createPresenceRouter } from './routes/presence.js';
 import { createUddoktaPayClient } from './modules/uddoktapay.client.js';
 import { resolveClientIp } from './security/client-ip.js';
 import { isAllowedUnsafeRequest } from './security/request-origin.js';
+import { blockDemoAuthAction } from './auth/middleware.js';
 
 export const createApp = ({ auth, config }) => {
   if (!auth || !config) throw new Error('Better Auth and validated configuration are required.');
   const app = express();
   app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
   // Trust only the configured number of proxy hops; req.ip is then derived
   // from the socket plus that trusted chain, never from an arbitrary header.
   if (config.trustedProxyHops > 0) app.set('trust proxy', config.trustedProxyHops);
@@ -63,6 +70,8 @@ export const createApp = ({ auth, config }) => {
       code: 'MAIL_NOT_CONFIGURED',
     });
   });
+  // Demo account can never change its password/email or delete itself.
+  app.use('/api/auth', blockDemoAuthAction(auth));
   // Better Auth must receive the raw request before Express body parsers consume it.
   app.all('/api/auth/*splat', toNodeHandler(auth));
   app.get('/api/health', (_req, res) => {

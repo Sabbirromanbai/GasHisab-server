@@ -1,7 +1,7 @@
 import { betterAuth } from 'better-auth';
 import { mongodbAdapter } from '@better-auth/mongo-adapter';
 import mongoose from 'mongoose';
-import { sendPasswordResetMail } from '../modules/mail.service.js';
+import { sendPasswordResetMail, sendVerificationMail } from '../modules/mail.service.js';
 
 const parseOrigin = (value, name) => {
   let url;
@@ -49,6 +49,16 @@ export const createAuthConfig = (env = process.env) => {
     throw new Error('AUTH_SIGNUP_ENABLED must be "true" or "false".');
   }
   const signUpEnabled = signUpEnabledRaw === 'true';
+  // Requiring verification locks out every EXISTING unverified account
+  // (demo, staff, dealers Sabbir created), so it is its own explicit
+  // switch: flip AUTH_REQUIRE_EMAIL_VERIFICATION=true only after
+  // existing accounts are marked verified. Verification mail is sent
+  // on sign-up whenever mail is configured, switch or not.
+  const requireVerificationRaw = env.AUTH_REQUIRE_EMAIL_VERIFICATION?.trim().toLowerCase();
+  if (requireVerificationRaw !== undefined && !['true', 'false'].includes(requireVerificationRaw)) {
+    throw new Error('AUTH_REQUIRE_EMAIL_VERIFICATION must be "true" or "false".');
+  }
+  const requireEmailVerification = requireVerificationRaw === 'true';
   // UddoktaPay (subscription payments) is OPTIONAL: both values or neither.
   // Absent must never break boot — checkout then answers 503
   // PAYMENT_NOT_CONFIGURED and dealers pay manually instead. A half-set
@@ -88,6 +98,7 @@ export const createAuthConfig = (env = process.env) => {
     environment,
     trustedProxyHops,
     signUpEnabled,
+    requireEmailVerification,
     uddoktapay,
     // Production supports a separately hosted Next.js origin; Secure is also required below.
     cookieSameSite: production ? 'none' : 'lax',
@@ -120,6 +131,7 @@ export const createBetterAuth = ({ db, mongoClient, config }) => {
       // (AUTH_SIGNUP_ENABLED=true). Hand-built configs without the flag —
       // including older tests — keep sign-up disabled (fail closed).
       disableSignUp: config.signUpEnabled !== true,
+      requireEmailVerification: config.requireEmailVerification === true && Boolean(config.mail),
       minPasswordLength: 12,
       maxPasswordLength: 128,
       // Direct password reset: dealer enters email on /forgot-password,
@@ -132,6 +144,13 @@ export const createBetterAuth = ({ db, mongoClient, config }) => {
           name: user.name,
           url,
         });
+      },
+    },
+    emailVerification: {
+      sendOnSignUp: Boolean(config.mail),
+      autoSignInAfterVerification: true,
+      sendVerificationEmail: async ({ user, url }) => {
+        await sendVerificationMail({ mail: config.mail, to: user.email, name: user.name, url });
       },
     },
     session: { expiresIn: 60 * 60 * 24 * 30, updateAge: 60 * 60 * 24 },
@@ -174,7 +193,7 @@ export const createBetterAuth = ({ db, mongoClient, config }) => {
       enabled: true,
       storage: 'database',
       customRules: {
-        '/sign-in/email': { window: 60, max: 30 },
+        '/sign-in/email': { window: 60, max: 10 },
         // Same ceiling for the sign-up endpoint now that it can be enabled.
         '/sign-up/email': { window: 60, max: 10 },
         '/request-password-reset': { window: 60, max: 5 },

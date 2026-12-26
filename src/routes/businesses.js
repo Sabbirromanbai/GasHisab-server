@@ -1,5 +1,5 @@
 import express from 'express';
-import { requireAuthentication, withTenant } from '../auth/middleware.js';
+import { blockDemo, requireAuthentication, withTenant } from '../auth/middleware.js';
 import {
   createBusiness,
   listBusinessesForUser,
@@ -38,7 +38,7 @@ export const createBusinessRouter = (auth) => {
   });
 
   // POST /api/businesses — create a business and owner membership.
-  router.post('/', requireAuthentication(auth), async (req, res, next) => {
+  router.post('/', requireAuthentication(auth), blockDemo, async (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const { business, trialGranted } = await createBusiness({
@@ -63,7 +63,7 @@ export const createBusinessRouter = (auth) => {
   // reset a staff login even while billing is locked.
 
   // POST /api/businesses/staff — owner creates a staff login.
-  router.post('/staff', ...withTenant(auth, ['owner'], { requireActiveSubscription: true }), async (req, res, next) => {
+  router.post('/staff', ...withTenant(auth, ['owner'], { requireActiveSubscription: true }), blockDemo, async (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const staff = await createStaffAccount({
@@ -132,7 +132,7 @@ export const createBusinessRouter = (auth) => {
 
   // POST /api/businesses/staff/:userId/reset-password — owner sets a
   // new password for a staff member (old sessions are invalidated).
-  router.post('/staff/:userId/reset-password', ...withTenant(auth, ['owner']), async (req, res, next) => {
+  router.post('/staff/:userId/reset-password', ...withTenant(auth, ['owner']), blockDemo, async (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const result = await resetStaffPassword({
@@ -151,7 +151,7 @@ export const createBusinessRouter = (auth) => {
   // address). The tenant guard derives the business from the verified
   // X-Business-Id header; the path id must name that same business or the
   // service answers BUSINESS_NOT_FOUND. The slug is never editable.
-  router.patch('/:id', ...withTenant(auth, ['owner']), async (req, res, next) => {
+  router.patch('/:id', ...withTenant(auth, ['owner']), blockDemo, async (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const business = await updateBusinessProfile({
@@ -170,7 +170,7 @@ export const createBusinessRouter = (auth) => {
   });
 
   // PATCH /api/businesses/members/:userId — owner-only role/status change.
-  router.patch('/members/:userId', ...withTenant(auth, ['owner']), async (req, res, next) => {
+  router.patch('/members/:userId', ...withTenant(auth, ['owner']), blockDemo, async (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const member = await updateBusinessMember({
@@ -187,7 +187,7 @@ export const createBusinessRouter = (auth) => {
   });
 
   // DELETE /api/businesses/members/:userId — owner-only membership removal.
-  router.delete('/members/:userId', ...withTenant(auth, ['owner']), async (req, res, next) => {
+  router.delete('/members/:userId', ...withTenant(auth, ['owner']), blockDemo, async (req, res, next) => {
     try {
       const result = await removeBusinessMember({
         businessId: req.auth.businessId,

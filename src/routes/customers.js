@@ -1,5 +1,5 @@
 import express from 'express';
-import { withTenant } from '../auth/middleware.js';
+import { blockDemo, withTenant } from '../auth/middleware.js';
 import { requireObjectId } from '../kernel/index.js';
 import { createCustomer, deactivateCustomer, getCustomer, getCustomerCustody, getCustomerDue, getCustomerDueBatch, getCustomerPayments, getCustomerSales, listBottlesOut, listCustomers, reconcileCustomerDue, recordOpeningDuePayment, updateCustomer } from '../modules/customer.service.js';
 
@@ -115,7 +115,7 @@ export const createCustomerRouter = (auth) => {
   });
 
   // deactivate (no destructive delete)
-  router.post('/:id/deactivate', ...tenantWrite, async (req, res, next) => {
+  router.post('/:id/deactivate', ...tenantWrite, blockDemo, async (req, res, next) => {
     try {
       const customer = await deactivateCustomer({ businessId: req.auth.businessId, actorId: req.auth.userId, customerId: req.params.id });
       return res.json({ customer });

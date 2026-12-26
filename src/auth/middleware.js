@@ -6,15 +6,52 @@ import User from '../modules/user.model.js';
 import { effectiveStatus } from '../modules/subscription.service.js';
 import { fromNodeHeaders } from 'better-auth/node';
 
+// The shared one-click demo account (credentials are public by design).
+// It may explore and enter example hisab, but must never lock everyone
+// out or spend money: sensitive writes are blocked server-side.
+export const DEMO_OWNER_EMAIL = 'demo@gashisab.app';
+export const isDemoEmail = (email) => email?.toLowerCase() === DEMO_OWNER_EMAIL;
+
+export const blockDemo = (req, res, next) => {
+  if (!req.auth?.isDemo) return next();
+  return res.status(403).json({
+    error: 'Demo account-e ei kaj kora jabe na. Nijer account khulle sob feature paben.',
+    code: 'DEMO_RESTRICTED',
+  });
+};
+
+/**
+ * Better Auth account actions the demo user must never perform:
+ * password/email change or account deletion would lock every visitor
+ * out of the shared demo. Runs before the Better Auth handler; only
+ * these paths pay the session lookup.
+ */
+const DEMO_BLOCKED_AUTH_PATHS = new Set([
+  '/change-password', '/set-password', '/change-email', '/update-user', '/delete-user',
+]);
+export const blockDemoAuthAction = (auth) => async (req, res, next) => {
+  if (req.method !== 'POST' || !DEMO_BLOCKED_AUTH_PATHS.has(req.path)) return next();
+  try {
+    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
+    if (isDemoEmail(session?.user?.email)) {
+      return res.status(403).json({
+        error: 'Demo account-er password/email change kora jabe na.',
+        code: 'DEMO_RESTRICTED',
+      });
+    }
+    return next();
+  } catch (error) { return next(error); }
+};
+
 export const requireAuthentication = (auth) => async (req, res, next) => {
   try {
     const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
     if (!session?.user?.id || !mongoose.isValidObjectId(session.user.id)) {
       return res.status(401).json({ error: 'Authentication required.', code: 'AUTHENTICATION_REQUIRED' });
     }
-    const user = await User.findOne({ _id: session.user.id, status: 'active' }).select('_id').lean();
+    const user = await User.findOne({ _id: session.user.id, status: 'active' }).select('_id email').lean();
     if (!user) return res.status(401).json({ error: 'Authentication required.', code: 'AUTHENTICATION_REQUIRED' });
-    req.auth = { userId: String(user._id) };
+    req.auth = { userId: String(user._id), isDemo: isDemoEmail(user.email) };
     return next();
   } catch (error) {
     return next(error);

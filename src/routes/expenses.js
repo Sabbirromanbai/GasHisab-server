@@ -1,5 +1,5 @@
 import express from 'express';
-import { withTenant } from '../auth/middleware.js';
+import { blockDemo, withTenant } from '../auth/middleware.js';
 import { normalizeIdempotencyKey, requireObjectId } from '../kernel/index.js';
 import {
   createExpense, createExpenseCategory, deactivateExpenseCategory, getExpense,
@@ -62,7 +62,7 @@ export const createExpenseRouter = (auth) => {
   });
 
   // void (the only correction path; record is kept, totals exclude it); owner/admin
-  router.post('/:id/void', ...tenantWrite, async (req, res, next) => {
+  router.post('/:id/void', ...tenantWrite, blockDemo, async (req, res, next) => {
     try {
       const body = bodyOf(req);
       const expense = await voidExpense({
@@ -109,7 +109,7 @@ export const createExpenseCategoryRouter = (auth) => {
   });
 
   // deactivate (no destructive delete); owner/admin
-  router.post('/:id/deactivate', ...tenantWrite, async (req, res, next) => {
+  router.post('/:id/deactivate', ...tenantWrite, blockDemo, async (req, res, next) => {
     try {
       const category = await deactivateExpenseCategory({
         businessId: req.auth.businessId,

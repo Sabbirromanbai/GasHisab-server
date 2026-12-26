@@ -57,3 +57,18 @@ export const sendPasswordResetMail = async ({ mail, to, name, url, fetchImpl }) 
     </div>`,
   });
 };
+
+/** Email-verification mail for public sign-up (Bangla first). */
+export const sendVerificationMail = async ({ mail, to, name, url, fetchImpl }) => {
+  const safeName = String(name ?? '').trim() || 'ব্যবহারকারী';
+  return sendMail({
+    mail, to, fetchImpl,
+    subject: 'GasHisab — ইমেইল যাচাই করুন (Verify your email)',
+    text: [
+      `আসসালামু আলাইকুম ${safeName},`, '',
+      'আপনার GasHisab account যাচাই করতে এই লিংকে যান:', url, '',
+      'আপনি account না খুললে এই ইমেইল উপেক্ষা করুন।', '', '— GasHisab',
+    ].join('\n'),
+    html: `<div style="font-family:sans-serif;line-height:1.6;color:#111"><p>আসসালামু আলাইকুম ${safeName},</p><p>আপনার GasHisab account যাচাই করতে <a href="${url}">এই লিংকে যান</a>।</p><p>আপনি account না খুললে এই ইমেইল উপেক্ষা করুন।</p><p>— GasHisab</p></div>`,
+  });
+};

@@ -1,5 +1,5 @@
 import express from 'express';
-import { withTenant } from '../auth/middleware.js';
+import { blockDemo, withTenant } from '../auth/middleware.js';
 import { requireObjectId } from '../kernel/index.js';
 import { createSupplier, deactivateSupplier, getSupplier, getSupplierBalanceBatch, getSupplierBalanceSummary, getSupplierPayments, getSupplierPurchases, listSuppliers, reconcileSupplierPurchaseBalance, updateSupplier } from '../modules/supplier.service.js';
 
@@ -70,7 +70,7 @@ export const createSupplierRouter = (auth) => {
     } catch (error) { return next(error); }
   });
 
-  router.post('/:id/deactivate', ...tenantWrite, async (req, res, next) => {
+  router.post('/:id/deactivate', ...tenantWrite, blockDemo, async (req, res, next) => {
     try { return res.json({ supplier: await deactivateSupplier({ businessId: req.auth.businessId, actorId: req.auth.userId, supplierId: req.params.id }) }); } catch (error) { return next(error); }
   });
 

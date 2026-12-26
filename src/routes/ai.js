@@ -43,7 +43,8 @@ Brand নাম context-এর brand অনুযায়ী lowercase-এ দ�
 const taka = (poisha) => `${Math.round((poisha ?? 0) / 100)} টাকা`;
 
 /** Dealer's own real data, tenant-scoped, compact. Never secrets/other dealers. */
-async function buildDealerContext(businessId) {
+async function buildDealerContext(businessId, role = 'owner') {
+  const isStaff = role === 'staff';
   const [business, brands, products, stocks, customers, suppliers, batches, sub, members, dash] =
     await Promise.all([
       Business.findById(businessId).select('name settings').lean(),
@@ -70,7 +71,7 @@ async function buildDealerContext(businessId) {
   lines.push(`Brand আছে: ${brandNames.length ? brandNames.join(', ') : 'কোনো brand/product এখনো যোগ করা নাই'}`);
   if (products.length) lines.push('Product/price/stock: ' + products.map((p) => {
     const st = stockBy.get(String(p._id)) ?? {};
-    return `${productLabel(p)} বিক্রি ${taka(p.sellingPrice)} কেনা ${taka(p.purchasePrice)} ভরা ${(st.fullQty ?? 0) + (st.newQty ?? 0)}টা খালি ${st.emptyQty ?? 0}টা`;
+    return `${productLabel(p)} বিক্রি ${taka(p.sellingPrice)}${isStaff ? '' : ` কেনা ${taka(p.purchasePrice)}`} ভরা ${(st.fullQty ?? 0) + (st.newQty ?? 0)}টা খালি ${st.emptyQty ?? 0}টা`;
   }).join(' | '));
   const dueCustomers = customers.map((c) => ({ name: c.name, due: (dueBy.get(String(c._id)) ?? 0) + (c.openingDuePoisha ?? 0) }))
     .filter((c) => c.due > 0).sort((a, b) => b.due - a.due).slice(0, 15);
@@ -79,7 +80,8 @@ async function buildDealerContext(businessId) {
   const pending = batches.flatMap((b) => (b.items ?? []).map((i) => ({ ...i, supplier: b.supplierName })))
     .filter((i) => (i.dispatchedQty ?? 0) > (i.receivedQty ?? 0));
   if (pending.length) lines.push('Refill বাকি (plant-এ খালি গেছে, ভরা আসে নাই): ' + pending.slice(0, 8).map((i) => `${i.brand ?? ''} ${i.cylinderSizeKg ?? ''}kg ${i.dispatchedQty - i.receivedQty}টা`).join(', '));
-  if (dash) lines.push(`আজ: বিক্রি ${taka(dash.today.sales.totalPoisha)} (${dash.today.sales.count}টা sale), নগদ ${taka(dash.today.sales.paidPoisha)}, আজকের বাকি ${taka(dash.today.sales.duePoisha)}। মোট customer বাকি ${taka(dash.customerDue.outstandingDuePoisha)}। Stock ভরা ${dash.stock.fullQty + dash.stock.newQty}টা খালি ${dash.stock.emptyQty}টা। এই মাস: আয় ${taka(dash.month.incomePoisha)}, খরচ ${taka(dash.month.expensePoisha)}, supplier-কে দেওয়া ${taka(dash.month.outflowPoisha)}, net ${taka(dash.month.netPoisha)}। Supplier কেনার বাকি ${taka(dash.supplierDue.purchaseDuePoisha)}।`);
+  if (dash && isStaff) lines.push(`আজ: বিক্রি ${taka(dash.today.sales.totalPoisha)} (${dash.today.sales.count}টা sale), নগদ ${taka(dash.today.sales.paidPoisha)}, আজকের বাকি ${taka(dash.today.sales.duePoisha)}। মোট customer বাকি ${taka(dash.customerDue.outstandingDuePoisha)}। Stock ভরা ${dash.stock.fullQty + dash.stock.newQty}টা খালি ${dash.stock.emptyQty}টা। (মাসের আয়/খরচ/লাভ ও supplier বাকি শুধু owner দেখতে পারেন।)`);
+  else if (dash) lines.push(`আজ: বিক্রি ${taka(dash.today.sales.totalPoisha)} (${dash.today.sales.count}টা sale), নগদ ${taka(dash.today.sales.paidPoisha)}, আজকের বাকি ${taka(dash.today.sales.duePoisha)}। মোট customer বাকি ${taka(dash.customerDue.outstandingDuePoisha)}। Stock ভরা ${dash.stock.fullQty + dash.stock.newQty}টা খালি ${dash.stock.emptyQty}টা। এই মাস: আয় ${taka(dash.month.incomePoisha)}, খরচ ${taka(dash.month.expensePoisha)}, supplier-কে দেওয়া ${taka(dash.month.outflowPoisha)}, net ${taka(dash.month.netPoisha)}। Supplier কেনার বাকি ${taka(dash.supplierDue.purchaseDuePoisha)}।`);
   if (sub) lines.push(`Subscription: ${effectiveStatus(sub, new Date())}, মেয়াদ ${new Date(sub.currentPeriodEnd).toISOString().slice(0, 10)} পর্যন্ত।`);
   const roles = members.reduce((a, m) => ({ ...a, [m.role]: (a[m.role] ?? 0) + 1 }), {});
   lines.push(`Team: ${Object.entries(roles).map(([r, n]) => `${r} ${n} জন`).join(', ') || 'শুধু owner'}`);
@@ -88,23 +90,35 @@ async function buildDealerContext(businessId) {
 
 const MAX_MESSAGE = 1000;
 const contextCache = new Map(); // businessId -> {at, text}; 60s, chat bursts reuse
-async function dealerContext(businessId) {
-  const hit = contextCache.get(businessId);
+async function dealerContext(businessId, role) {
+  const key = `${businessId}:${role === 'staff' ? 'staff' : 'owner'}`;
+  const hit = contextCache.get(key);
   if (hit && Date.now() - hit.at < 60_000) return hit.text;
-  const text = await buildDealerContext(businessId);
-  contextCache.set(businessId, { at: Date.now(), text });
+  const text = await buildDealerContext(businessId, role);
+  contextCache.set(key, { at: Date.now(), text });
   if (contextCache.size > 200) contextCache.delete(contextCache.keys().next().value);
   return text;
 }
-const RATE_LIMIT = 20; // per business per minute
 const buckets = new Map();
-
-function rateLimited(businessId) {
+function rateLimited(businessId, limit) {
   const now = Date.now();
   const bucket = (buckets.get(businessId) ?? []).filter((t) => now - t < 60_000);
   bucket.push(now);
   buckets.set(businessId, bucket);
-  return bucket.length > RATE_LIMIT;
+  return bucket.length > limit;
+}
+// Daily AI cap per business (Dhaka day) so a shared demo login or a
+// runaway client cannot burn the free Groq/Gemini quota for everyone.
+const dailyBuckets = new Map();
+function dailyLimited(businessId, limit) {
+  const day = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const key = `${businessId}:${day}`;
+  const count = (dailyBuckets.get(key) ?? 0) + 1;
+  dailyBuckets.set(key, count);
+  if (dailyBuckets.size > 500) {
+    for (const k of dailyBuckets.keys()) if (!k.endsWith(day)) dailyBuckets.delete(k);
+  }
+  return count > limit;
 }
 
 function providers() {
@@ -202,8 +216,23 @@ export const createAiRouter = (auth) => {
   router.post('/chat', ...tenant, async (req, res) => {
     const chain = providers();
     if (chain.length === 0) return res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
-    if (rateLimited(req.auth.businessId)) {
+    const isDemo = req.auth.isDemo === true;
+    // Subscription gate: expired/cancelled businesses use the frontend
+    // rule parser instead of burning provider quota. Demo is exempt
+    // (showcase) but tightly capped below.
+    if (!isDemo) {
+      const sub = await Subscription.findOne({ businessId: req.auth.businessId })
+        .select('status currentPeriodEnd').lean().catch(() => null);
+      const status = sub ? effectiveStatus(sub, new Date()) : 'none';
+      if (status !== 'trial' && status !== 'active') {
+        return res.status(403).json({ error: 'AI_SUBSCRIPTION_INACTIVE', code: 'SUBSCRIPTION_INACTIVE' });
+      }
+    }
+    if (rateLimited(req.auth.businessId, isDemo ? 5 : 20)) {
       return res.status(429).json({ error: 'একটু ধীরে বলুন, এক মিনিট পর আবার চেষ্টা করুন।' });
+    }
+    if (dailyLimited(req.auth.businessId, isDemo ? 30 : 300)) {
+      return res.status(429).json({ error: 'আজকের AI limit শেষ। কাল আবার চেষ্টা করুন।', code: 'AI_DAILY_LIMIT' });
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const message = typeof body.message === 'string' ? body.message.trim().slice(0, MAX_MESSAGE) : '';
@@ -215,7 +244,7 @@ export const createAiRouter = (auth) => {
           .map((m) => ({ role: m.role, content: m.content.slice(0, 600) }))
       : [];
     let context = '';
-    try { context = await dealerContext(req.auth.businessId); }
+    try { context = await dealerContext(req.auth.businessId, req.auth.role); }
     catch (e) { console.error('[ai] context failed:', e?.message); }
     if (!context && typeof body.context === 'string') context = body.context.slice(0, 2000);
     const messages = [
